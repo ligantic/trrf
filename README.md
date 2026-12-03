@@ -35,6 +35,33 @@ the debugger stays attached to one process. Stop the service with the **Django:
 Stop debug server** task when debugging is complete; the databases and dev
 container remain running.
 
+### Completed one-off modules
+
+The parent dashboard offers **Contact curator for changes** and a neutral-grey
+**View** button with a read-only lock indicator for completed one-off modules.
+The contact link uses the configured `CURATOR_EMAIL`. View opens the existing
+read-only form route for that participant and context; that route rejects POST
+and DELETE requests. This dashboard action does not change edit permissions on
+other routes. Incomplete one-off and longitudinal module actions are unchanged.
+
+### Report previews
+
+The reports list includes a **Preview** button alongside CSV and JSON downloads.
+It opens a read-only table of up to the first 100 matching participant records,
+ordered by participant ID, using the CSV export's headings and column order.
+The same report access permissions, registry restrictions, working-group and
+consent filters apply. CSV heading validation also applies to previews.
+Downloads from either page continue to include all matching records.
+
+In the report designer, **Exclude patients by working group** removes patients
+belonging to any selected exclusion group before inclusion and consent filters
+are applied. Exclusion takes precedence: a patient in both a test group and an
+included default group will not appear in previews, CSV or JSON downloads.
+Leave the exclusion filter disabled to preserve existing report behaviour.
+Registry definition exports retain these selections in the optional
+`exclude_working_groups` report key; older definitions without it have no
+working-group exclusions.
+
 ### Restoring QA data
 
 Replace both local databases from plain SQL PostgreSQL dumps with:
@@ -63,4 +90,3 @@ Matthew Bellgard, Christophe Beroud, Kay Parkinson, Tess Harris, Segolene Ayme, 
 Rodrigues M, Hammond-Tooke G, Kidd A, Love D, Patel R, Dawkins H, Bellgard M, Roxburgh R, The New Zealand Neuromuscular Disease Registry. J Clin Neurosci, 2012. 19(12): p. 1749-50.
 
 Bellgard MI, Macgregor A, Janon F, Harvey A, O'leary P, Hunter A and Dawkins H, A modular approach to disease registry design: successful adoption of an internet-based rare disease registry. Hum Mutat 33: E2356-2366.
-

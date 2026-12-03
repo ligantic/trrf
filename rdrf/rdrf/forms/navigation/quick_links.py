@@ -148,6 +148,21 @@ class LinkDefs:
     DashboardWidgets = make_link(
         "admin:rdrf_registrydashboardwidget_changelist", _("Dashboard Widgets")
     )
+    RxNormReleases = make_link(
+        "admin:rdrf_rxnormrelease_changelist", _("RxNorm Releases")
+    )
+    RxNormImports = make_link(
+        "admin:rdrf_rxnormimport_changelist", _("RxNorm Imports")
+    )
+    RxNormConcepts = make_link(
+        "admin:rdrf_rxnormconcept_changelist", _("RxNorm Concepts")
+    )
+    RxNormSearchNames = make_link(
+        "admin:rdrf_rxnormsearchname_changelist", _("RxNorm Search Names")
+    )
+    RxNormActiveRelease = make_link(
+        "admin:rdrf_rxnormactiverelease_changelist", _("RxNorm Active Release")
+    )
     LongitudinalFollowups = make_link(
         "admin:rdrf_longitudinalfollowup_changelist",
         _("Longitudinal Followups"),
@@ -259,6 +274,11 @@ class RegularLinks(Links):
         LinkDefs.FormTitlesConfig,
         LinkDefs.WhitelistedFileExtension,
         LinkDefs.TotpDevices,
+        LinkDefs.RxNormReleases,
+        LinkDefs.RxNormImports,
+        LinkDefs.RxNormConcepts,
+        LinkDefs.RxNormSearchNames,
+        LinkDefs.RxNormActiveRelease,
     )
 
     WORKING_GROUPS = make_entries(

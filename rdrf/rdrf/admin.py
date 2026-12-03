@@ -68,6 +68,13 @@ from rdrf.models.definition.models import (
     WhitelistedFileExtension,
 )
 from rdrf.models.pro_instruments import PROInstrument
+from rdrf.models.rxnorm import (
+    RxNormActiveRelease,
+    RxNormConcept,
+    RxNormImport,
+    RxNormRelease,
+    RxNormSearchName,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -645,6 +652,52 @@ class PROInstrumentAdmin(admin.ModelAdmin):
     prepopulated_fields = {"slug": ("display_name",)}
 
 
+class RxNormReadOnlyAdmin(admin.ModelAdmin):
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class RxNormReleaseAdmin(RxNormReadOnlyAdmin):
+    list_display = (
+        "source_identifier", "source_date", "status", "created_at", "activated_at"
+    )
+    list_filter = ("status",)
+    search_fields = ("source_identifier", "checksum_sha256")
+
+
+class RxNormImportAdmin(RxNormReadOnlyAdmin):
+    list_display = (
+        "id", "release", "mode", "status", "started_at", "completed_at"
+    )
+    list_filter = ("status", "mode")
+    list_select_related = ("release",)
+
+
+class RxNormConceptAdmin(RxNormReadOnlyAdmin):
+    list_display = ("rxcui", "canonical_name", "tty", "release")
+    list_filter = ("tty",)
+    search_fields = ("rxcui", "canonical_name")
+    list_select_related = ("release",)
+
+
+class RxNormSearchNameAdmin(RxNormReadOnlyAdmin):
+    list_display = ("rxaui", "name", "tty", "concept", "release")
+    list_filter = ("tty",)
+    search_fields = ("rxaui", "name", "concept__rxcui")
+    list_select_related = ("concept", "release")
+
+
+class RxNormActiveReleaseAdmin(RxNormReadOnlyAdmin):
+    list_display = ("release",)
+    list_select_related = ("release",)
+
+
 DESIGN_MODE_ADMIN_COMPONENTS = [
     (Registry, RegistryAdmin),
     (PROInstrument, PROInstrumentAdmin),
@@ -667,6 +720,11 @@ DESIGN_MODE_ADMIN_COMPONENTS = [
 ]
 
 NORMAL_MODE_ADMIN_COMPONENTS = [
+    (RxNormRelease, RxNormReleaseAdmin),
+    (RxNormImport, RxNormImportAdmin),
+    (RxNormConcept, RxNormConceptAdmin),
+    (RxNormSearchName, RxNormSearchNameAdmin),
+    (RxNormActiveRelease, RxNormActiveReleaseAdmin),
     (Registry, RegistryAdmin),
     (EmailNotification, EmailNotificationAdmin),
     (EmailTemplate, EmailTemplateAdmin),
