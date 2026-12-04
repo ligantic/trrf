@@ -11,6 +11,10 @@ services:
       context: ..
       dockerfile: .devcontainer/Dockerfile
     command: sleep infinity
+    env_file:
+      - .env.example
+      - path: .env_local
+        required: false
     volumes:
       - "../..:/workspaces/fast-au"
     working_dir: /workspaces/fast-au/gasr/rdrf
@@ -57,9 +61,11 @@ services:
       ALLOWED_HOSTS: "${RUNSERVER_ALLOWED_HOSTS-127.0.0.1 localhost [::1]}"
       DJANGO_FIXTURES: "${RUNSERVER_FIXTURES-DEV}"
     env_file:
+      - .env.example
       - docker/dev/envs/postgres
       - docker/dev/envs/runserver
-      - .env_local
+      - path: .env_local
+        required: false
     restart: on-failure
     volumes:
       - "${HOST_WORKSPACE_FOLDER:-.}:/app"
@@ -75,9 +81,11 @@ services:
   longitudinal-followup-lambda:
     image: ${TRRF_IMAGE_NAME}
     env_file:
+      - .env.example
       - docker/dev/envs/postgres
       - docker/dev/envs/runserver
-      - .env_local
+      - path: .env_local
+        required: false
     volumes:
       - "${HOST_WORKSPACE_FOLDER:-.}:/app"
       - "${HOST_WORKSPACE_FOLDER:-.}/data/dev/:/data"

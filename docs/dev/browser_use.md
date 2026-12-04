@@ -9,12 +9,14 @@ Run the **Django: Prepare local database** task once, then start the registry wi
 ## Local Environment
 
 The tracked `.env.example` supplies non-secret development defaults, including
-smtp4dev. Copy it to `.env_local` for machine-specific overrides; `.env_local`
-is ignored by Git and is read by Docker Compose.
+smtp4dev. Put machine-specific application overrides in the optional,
+Git-ignored `.env_local`. The devcontainer and Compose application services
+load both files, with `.env_local` applied last. Compose reads `.env`
+separately for interpolation, such as image names.
 
-The devcontainer includes direnv and the recommended VS Code extension. From
-the workspace root, run `direnv allow` once to load `.env.example` and then
-apply values from `rdrf/.env_local` when it exists.
+For the Angelman workspace's direnv setup, see its `docs/dev/browser_use.md`.
+Recreate the devcontainer after changing its configuration or to refresh its
+inherited environment.
 
 ## Open the Login Page
 
@@ -42,7 +44,6 @@ To verify delivery and assert the API recorded the message, run from the devcont
 
 ```sh
 cd /workspaces/fast-au/gasr/rdrf
-set -a && . ./.env_local && . ./docker/dev/envs/postgres && . ./docker/dev/envs/runserver && set +a
 python rdrf/manage.py shell --settings=rdrf.settings -c "from django.core.mail import send_mail; assert send_mail('smtp4dev smoke test', 'Local SMTP capture is working.', 'test@xxx.local', ['recipient@example.local']) == 1"
 python -c "from urllib.request import urlopen; assert 'smtp4dev smoke test' in urlopen('http://smtp4dev/api/messages').read().decode()"
 ```
