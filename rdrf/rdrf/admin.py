@@ -1,14 +1,24 @@
 import datetime
 import logging
+import subprocess
+import sys
 from functools import partial
+from pathlib import Path
 
 from django.conf import settings
 from django.contrib import admin, messages
 from django.contrib.auth import get_user_model
+from django.core.exceptions import PermissionDenied
+from django.db import router, transaction
 from django.forms import ChoiceField, ModelForm
-from django.http import HttpResponse
+from django.http import (
+    HttpResponse,
+    HttpResponseNotAllowed,
+    HttpResponseRedirect,
+)
 from django.template import Context, loader
-from django.urls import reverse
+from django.urls import path, reverse
+from django.utils import timezone
 from django.utils.safestring import mark_safe
 from django.utils.translation import gettext as _
 from registration.admin import RegistrationAdmin
@@ -672,11 +682,93 @@ class RxNormReleaseAdmin(RxNormReadOnlyAdmin):
 
 
 class RxNormImportAdmin(RxNormReadOnlyAdmin):
+    change_list_template = "admin/rdrf/rxnormimport/change_list.html"
     list_display = (
-        "id", "release", "mode", "status", "started_at", "completed_at"
+        "id",
+        "release",
+        "mode",
+        "status",
+        "received_at",
+        "started_at",
+        "completed_at",
     )
     list_filter = ("status", "mode")
     list_select_related = ("release",)
+
+    def get_urls(self):
+        custom_urls = [
+            path(
+                "run-import/",
+                self.admin_site.admin_view(self.run_import),
+                name="rdrf_rxnormimport_run",
+            )
+        ]
+        return custom_urls + super().get_urls()
+
+    def run_import(self, request):
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        if not request.user.is_superuser:
+            raise PermissionDenied
+
+        database = router.db_for_write(RxNormImport)
+        now = timezone.now()
+        import_record = RxNormImport.objects.using(database).create(
+            mode=RxNormImport.Mode.FULL_REBUILD,
+            status=RxNormImport.Status.PENDING,
+            received_at=now,
+        )
+        transaction.on_commit(
+            partial(
+                self._launch_rxnorm_import,
+                import_record.pk,
+                database,
+            ),
+            using=database,
+        )
+        messages.success(
+            request,
+            f"RxNorm import {import_record.pk} has been queued. "
+            "Refresh this page to monitor its status.",
+        )
+        return HttpResponseRedirect(
+            reverse("admin:rdrf_rxnormimport_changelist")
+        )
+
+    def _launch_rxnorm_import(self, import_id, database):
+        manage_py = Path(settings.WEBAPP_ROOT) / "manage.py"
+        try:
+            if not manage_py.is_file():
+                raise FileNotFoundError("Django manage.py was not found.")
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    str(manage_py),
+                    "import_rxnorm",
+                    "--import-id",
+                    str(import_id),
+                ],
+                cwd=settings.WEBAPP_ROOT,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )
+        except OSError:
+            logger.exception(
+                "Could not launch RxNorm import process %s.", import_id
+            )
+            RxNormImport.objects.using(database).filter(
+                pk=import_id,
+                status=RxNormImport.Status.PENDING,
+            ).update(
+                status=RxNormImport.Status.FAILED,
+                completed_at=timezone.now(),
+                error_summary=(
+                    "Could not start the import process; see server logs."
+                ),
+            )
 
 
 class RxNormConceptAdmin(RxNormReadOnlyAdmin):

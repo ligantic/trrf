@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from django.contrib import admin
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -160,3 +162,68 @@ class RxNormAdminTests(TestCase):
                     ).status_code,
                     403,
                 )
+
+    @patch("rdrf.admin.subprocess.Popen")
+    def test_superuser_can_queue_a_detached_import_from_admin(self, popen):
+        user = CustomUser.objects.create(
+            username="rxnorm-importer",
+            is_active=True,
+            is_staff=True,
+            is_superuser=True,
+        )
+        self.client.force_login(
+            user, backend="django.contrib.auth.backends.ModelBackend"
+        )
+        changelist = reverse("admin:rdrf_rxnormimport_changelist")
+        response = self.client.get(changelist)
+        self.assertContains(
+            response, "Download and import current RxNorm release"
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(reverse("admin:rdrf_rxnormimport_run"))
+
+        self.assertRedirects(response, changelist)
+        import_record = RxNormImport.objects.get(
+            status=RxNormImport.Status.PENDING
+        )
+        command = popen.call_args.args[0]
+        self.assertEqual(command[-2:], ["--import-id", str(import_record.pk)])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+    @patch("rdrf.admin.subprocess.Popen", side_effect=OSError("launch failed"))
+    def test_failed_process_launch_is_visible_in_the_import_history(
+        self, popen
+    ):
+        user = CustomUser.objects.create(
+            username="rxnorm-launch-failure",
+            is_active=True,
+            is_staff=True,
+            is_superuser=True,
+        )
+        self.client.force_login(
+            user, backend="django.contrib.auth.backends.ModelBackend"
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(reverse("admin:rdrf_rxnormimport_run"))
+
+        self.assertEqual(response.status_code, 302)
+        import_record = RxNormImport.objects.get()
+        self.assertEqual(import_record.status, RxNormImport.Status.FAILED)
+        self.assertIn("Could not start", import_record.error_summary)
+
+    def test_staff_user_cannot_trigger_an_import(self):
+        user = CustomUser.objects.create(
+            username="rxnorm-non-superuser",
+            is_active=True,
+            is_staff=True,
+        )
+        self.client.force_login(
+            user, backend="django.contrib.auth.backends.ModelBackend"
+        )
+
+        response = self.client.post(reverse("admin:rdrf_rxnormimport_run"))
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(RxNormImport.objects.exists())
