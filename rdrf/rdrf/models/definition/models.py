@@ -710,6 +710,20 @@ class CommonDataElement(models.Model):
                     }
                 )
 
+        if self.widget_name == "RxNormWidget" and (
+            self.datatype != CDEDataTypes.STRING
+            or self.pv_group
+            or self.allow_multiple
+            or self.calculation
+        ):
+            raise ValidationError(
+                {
+                    "widget_name": _(
+                        "RxNormWidget requires a single free-text string CDE."
+                    )
+                }
+            )
+
         if self.allow_multiple and self.widget_name == "RadioSelect":
             raise ValidationError(
                 {

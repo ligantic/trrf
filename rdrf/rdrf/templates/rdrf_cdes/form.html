@@ -18,6 +18,7 @@
 <script type="text/javascript" src="{% static 'js/form.js' %}"></script>
 <script type="text/javascript" src="{% static 'js/formset_entries.js' %}"></script>
 <script type="text/javascript" src="{% static 'js/form_dsl.js' %}"></script>
+<script type="text/javascript" src="{% static 'js/rxnorm_lookup.js' %}"></script>
 <script type="text/javascript" src="{% static 'js/calculated_field_plugin.js' %}"></script>
 <script type="text/javascript" src="{% static 'js/xnat_lookup_plugin.js' %}"></script>
 <script type="text/javascript" src="{% static 'js/lookup.js' %}"></script>
@@ -355,7 +356,7 @@
         {% include "rdrf_cdes/clinical_form_section_rail.html" %}
     </div>
     <div class="col-lg-9 col-12">
-        <form class="form-horizontal" id="main-form" novalidate enctype="multipart/form-data" method="post"{% if read_only %} onsubmit="return false;"{% endif %}>{% csrf_token %}
+        <form class="form-horizontal" id="main-form" novalidate enctype="multipart/form-data" method="post" data-rdrf-rxnorm-url="{% url 'rxnorm_search' registry_code form_name patient_id context_id %}"{% if read_only %} onsubmit="return false;"{% endif %}>{% csrf_token %}
             <input class="form-control" type="hidden" name="position">
 
             {% include "rdrf_cdes/clinical_form_actions.html" with action_position="top" show_print_button=False %}

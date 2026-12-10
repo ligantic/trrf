@@ -4,6 +4,7 @@ import zipfile
 from datetime import date
 from io import StringIO
 
+from django.core import signing
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import TestCase
@@ -15,7 +16,13 @@ from rdrf.models.rxnorm import (
     RxNormRelease,
     RxNormSearchName,
 )
+from rdrf.services.rxnorm_answers import search_with_snapshots
 from rdrf.services.rxnorm_import import RxNormImportError, import_archive
+from rdrf.services.rxnorm_relationships import (
+    RxNormRelationshipsUnavailable,
+    related_ingredients,
+)
+from rdrf.services.rxnorm_search import RxNormSearchUnavailable, search_rxnorm
 
 
 def rrf_row(rxcui, rxaui, tty, name, sab="RXNORM", language="ENG", status="N"):
@@ -42,10 +49,40 @@ def rrf_row(rxcui, rxaui, tty, name, sab="RXNORM", language="ENG", status="N"):
     return "|".join(fields) + "|"
 
 
-def make_archive(rows):
+def relationship_row(source, target, rela, rui, sab="RXNORM", status=""):
+    fields = [
+        target,
+        "",
+        "CUI",
+        "RO",
+        source,
+        "",
+        "CUI",
+        rela,
+        rui,
+        "",
+        sab,
+        "",
+        "",
+        "",
+        status,
+        "",
+    ]
+    return "|".join(fields) + "|"
+
+
+def make_archive(rows, relationships=None):
+    if relationships is None:
+        relationships = [
+            relationship_row("unselected", "unselected2", "consists_of", "R0")
+        ]
     temporary_directory = tempfile.TemporaryDirectory()
     path = os.path.join(temporary_directory.name, "rxnorm.zip")
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "RxNorm_full_11022026/rrf/RXNREL.RRF",
+            "\n".join(relationships),
+        )
         archive.writestr(
             "RxNorm_full_11022026/rrf/RXNCONSO.RRF",
             "\r\n".join(rows),
@@ -77,7 +114,7 @@ class RxNormImportTests(TestCase):
             [
                 rrf_row("123", "456", "SY", "Clobazam"),
                 rrf_row("123", "123", "IN", "clobazam"),
-                rrf_row("999", "999", "IN", "suppressed", status="O"),
+                rrf_row("999", "999", "IN", "suppressed", status="Y"),
                 rrf_row("888", "888", "IN", "other source", sab="MTHSPL"),
             ]
         )
@@ -102,6 +139,53 @@ class RxNormImportTests(TestCase):
             RxNormActiveRelease.objects.get(pk=1).release_id, release.pk
         )
         self.assertEqual(import_record.status, RxNormImport.Status.SUCCEEDED)
+
+    def test_imports_obsolete_names_with_status_and_prefers_active_concepts(self):
+        temporary_directory, path = make_archive(
+            [
+                rrf_row("151794", "10", "BN", "Frisium", status="O"),
+                rrf_row("151794", "11", "SY", "Frisium old", status="O"),
+                rrf_row("2", "12", "BN", "old brand", status="O"),
+                rrf_row("2", "13", "BN", "current brand"),
+                rrf_row("3", "14", "BN", "editor suppressed", status="Y"),
+                rrf_row("4", "15", "SBD", "non-prescribable", status="E"),
+            ]
+        )
+        self.addCleanup(temporary_directory.cleanup)
+        release = import_archive(
+            path, "a" * 64, self.metadata, self._import_record()
+        )
+        frisium = search_rxnorm("Frisium")[0]
+        self.assertEqual(frisium["rxcui"], "151794")
+        self.assertEqual(frisium["suppression"], "O")
+        self.assertEqual(frisium["matched_suppression"], "O")
+        current = release.concepts.get(rxcui="2")
+        self.assertEqual(
+            (current.canonical_name, current.suppression),
+            ("current brand", "N"),
+        )
+        old_alias = search_rxnorm("old brand")[0]
+        self.assertEqual(old_alias["name"], "current brand")
+        self.assertEqual(old_alias["matched_suppression"], "O")
+        self.assertEqual(search_rxnorm("editor suppressed"), [])
+        self.assertEqual(search_rxnorm("non-prescribable"), [])
+
+        binding = {"user": 1}
+        result = search_with_snapshots("Frisium", binding)[0]
+        snapshot = signing.loads(
+            result["token"], salt="rdrf.rxnorm.selection.v1"
+        )["snapshot"]
+        self.assertEqual(snapshot["concept"]["suppression"], "O")
+        self.assertEqual(snapshot["matched_name"]["suppression"], "O")
+        self.assertEqual(snapshot["relationships"], [])
+
+    def test_import_does_not_activate_a_catalogue_with_only_obsolete_concepts(self):
+        temporary_directory, path = make_archive(
+            [rrf_row("151794", "10", "BN", "Frisium", status="O")]
+        )
+        self.addCleanup(temporary_directory.cleanup)
+        with self.assertRaisesRegex(RxNormImportError, "no eligible active"):
+            import_archive(path, "a" * 64, self.metadata, self._import_record())
 
     def test_invalid_archive_preserves_active_release(self):
         good_directory, good_path = make_archive(
@@ -146,6 +230,141 @@ class RxNormImportTests(TestCase):
         self.assertFalse(
             RxNormSearchName.objects.filter(release=failed_release).exists()
         )
+
+    def test_imports_supported_directed_relationships_and_intermediates(self):
+        temporary_directory, path = make_archive(
+            [
+                rrf_row("1", "1", "IN", "acetaminophen"),
+                rrf_row("2", "2", "BN", "Tylenol"),
+                rrf_row("3", "3", "SCDC", "acetaminophen 325 MG"),
+                rrf_row("4", "4", "SBD", "acetaminophen 325 MG [Tylenol]"),
+            ],
+            [
+                relationship_row("2", "1", "tradename_of", "R1"),
+                relationship_row("4", "3", "consists_of", "R2"),
+                relationship_row("3", "1", "has_ingredient", "R3"),
+                relationship_row("2", "1", "tradename_of", "R4", status="O"),
+            ],
+        )
+        self.addCleanup(temporary_directory.cleanup)
+        release = import_archive(
+            path, "a" * 64, self.metadata, self._import_record()
+        )
+        release.refresh_from_db()
+        self.assertTrue(release.relationships_complete)
+        self.assertEqual(release.relationships.count(), 3)
+        relation = release.relationships.get(rui="R2")
+        self.assertEqual(
+            (relation.source.rxcui, relation.target.rxcui), ("4", "3")
+        )
+        self.assertFalse(
+            release.search_names.filter(concept__rxcui="3").exists()
+        )
+        ingredients = related_ingredients(release.pk, "4")
+        self.assertEqual([item["rxcui"] for item in ingredients], ["1"])
+        self.assertEqual(
+            [edge["rela"] for edge in ingredients[0]["path"]],
+            ["consists_of", "has_ingredient"],
+        )
+        self.assertEqual(
+            [item["rxcui"] for item in related_ingredients(release.pk, "2")],
+            ["1"],
+        )
+
+    def test_incomplete_release_cannot_resolve_ingredients(self):
+        release = RxNormRelease.objects.create(
+            source_identifier="old",
+            identity_source="test",
+            checksum_sha256="a" * 64,
+        )
+        with self.assertRaises(RxNormRelationshipsUnavailable):
+            related_ingredients(release.pk, "1")
+
+    def test_missing_relationship_data_does_not_replace_active_release(self):
+        good_directory, good_path = make_archive(
+            [rrf_row("123", "123", "IN", "clobazam")]
+        )
+        self.addCleanup(good_directory.cleanup)
+        active = import_archive(
+            good_path, "a" * 64, self.metadata, self._import_record()
+        )
+        bad_directory, bad_path = make_archive(
+            [rrf_row("123", "123", "IN", "clobazam")], relationships=[]
+        )
+        self.addCleanup(bad_directory.cleanup)
+        with self.assertRaisesRegex(RxNormImportError, "no eligible"):
+            import_archive(
+                bad_path, "b" * 64, self.metadata, self._import_record()
+            )
+        self.assertEqual(
+            RxNormActiveRelease.objects.get(pk=1).release_id, active.pk
+        )
+
+    def test_successful_import_prunes_superseded_catalog_but_keeps_metadata(
+        self,
+    ):
+        first_directory, first_path = make_archive(
+            [rrf_row("123", "123", "IN", "clobazam")]
+        )
+        self.addCleanup(first_directory.cleanup)
+        previous = import_archive(
+            first_path, "a" * 64, self.metadata, self._import_record()
+        )
+        previous.refresh_from_db()
+        self.assertTrue(previous.catalog_data_retained)
+        self.assertTrue(previous.concepts.exists())
+
+        next_directory, next_path = make_archive(
+            [rrf_row("456", "456", "IN", "lamotrigine")]
+        )
+        self.addCleanup(next_directory.cleanup)
+        next_metadata = {
+            **self.metadata,
+            "source_identifier": "2026-12-01",
+        }
+        active = import_archive(
+            next_path,
+            "b" * 64,
+            next_metadata,
+            self._import_record(),
+        )
+
+        previous.refresh_from_db()
+        self.assertEqual(previous.status, RxNormRelease.Status.SUPERSEDED)
+        self.assertFalse(previous.catalog_data_retained)
+        self.assertEqual(previous.counts["concept_count"], 1)
+        self.assertFalse(previous.concepts.exists())
+        self.assertFalse(previous.search_names.exists())
+        self.assertFalse(previous.relationships.exists())
+        self.assertTrue(active.catalog_data_retained)
+        self.assertTrue(active.concepts.exists())
+
+    def test_search_ranks_exact_aliases_and_preserves_distinct_concepts(self):
+        temporary_directory, path = make_archive(
+            [
+                rrf_row("1", "1", "IN", "acetaminophen"),
+                rrf_row("1", "2", "SY", "Panadol"),
+                rrf_row("2", "3", "BN", "Panadol"),
+                rrf_row("3", "4", "BN", "Panadol Extra"),
+                rrf_row("4", "5", "SCDC", "Intermediate"),
+                rrf_row("4", "6", "SY", "Panadol intermediate"),
+            ]
+        )
+        self.addCleanup(temporary_directory.cleanup)
+        release = import_archive(
+            path, "a" * 64, self.metadata, self._import_record()
+        )
+        results = search_rxnorm("  Ｐａｎａｄｏｌ  ")
+        self.assertEqual({item["rxcui"] for item in results[:2]}, {"1", "2"})
+        self.assertEqual(results[2]["rxcui"], "3")
+        self.assertTrue(
+            all(item["release_id"] == release.pk for item in results)
+        )
+        self.assertEqual(len(search_rxnorm("panadol", limit=1)), 1)
+
+    def test_search_requires_relationship_ready_active_release(self):
+        with self.assertRaises(RxNormSearchUnavailable):
+            search_rxnorm("example")
 
     def test_management_command_imports_an_operator_supplied_zip(self):
         temporary_directory, path = make_archive(

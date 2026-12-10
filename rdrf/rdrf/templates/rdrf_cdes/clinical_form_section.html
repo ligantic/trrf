@@ -33,6 +33,9 @@
             {% if forms|is_formset:s %}
             {% with formset=forms|get_form_object:s %}
             <div id="mgmt_{{formset.prefix}}">{{formset.management_form}}</div>
+            {% if formset.non_form_errors %}
+            <div class="rdrf-field-error" role="alert">{{ formset.non_form_errors }}</div>
+            {% endif %}
             {% if not read_only %}
             <div style="display: none;" class="rdrf-multisection-entry" id="empty_{{formset.prefix}}">
                 {% include "rdrf_cdes/formset_entry_actions.html" %}

@@ -44,6 +44,21 @@ read-only form route for that participant and context; that route rejects POST
 and DELETE requests. This dashboard action does not change edit permissions on
 other routes. Incomplete one-off and longitudinal module actions are unchanged.
 
+### RxNorm lookup
+
+The medication lookup includes current and obsolete (`SUPPRESS=O`) RxNorm names.
+The lookup presents medication names without technical identifiers or obsolete
+labels; suppression status is retained with the saved selection. Users can
+choose the name they entered from the suggestions instead of selecting a
+catalogue match. Editor-suppressed and non-prescribable names remain excluded.
+Historical ingredient relationships are not inferred if they are absent from
+the imported active relationships.
+
+After applying migrations, an existing catalogue must be rebuilt to include
+obsolete names: run `python3 rdrf/manage.py import_rxnorm --full-rebuild` from
+the RDRF root. A rebuild activates the new snapshot and prunes the superseded
+catalogue; obtain approval before running it against a shared database.
+
 ### Report previews
 
 The reports list includes a **Preview** button alongside CSV and JSON downloads.

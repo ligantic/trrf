@@ -6,16 +6,19 @@ from urllib.parse import urlencode
 from aws_xray_sdk.core import xray_recorder
 from django.conf import settings
 from django.contrib import messages
+from django.core import signing
 from django.core.exceptions import PermissionDenied
+from django.db import DatabaseError, router, transaction
 from django.forms.formsets import formset_factory
 from django.forms.models import inlineformset_factory
+from django.forms.utils import ErrorList
 from django.forms.widgets import Textarea
 from django.http import (
     FileResponse,
     Http404,
     HttpResponse,
-    HttpResponseNotFound,
     HttpResponseNotAllowed,
+    HttpResponseNotFound,
     HttpResponseRedirect,
     JsonResponse,
 )
@@ -60,6 +63,7 @@ from rdrf.forms.file_upload import wrap_file_cdes, wrap_fs_data_for_form
 from rdrf.forms.navigation.locators import PatientLocator
 from rdrf.forms.navigation.wizard import NavigationFormType, NavigationWizard
 from rdrf.forms.progress.form_progress import FormProgress
+from rdrf.forms.widgets import widgets
 from rdrf.forms.widgets.widgets import get_widgets_for_data_type
 from rdrf.helpers.cde_data_types import CDEDataTypes
 from rdrf.helpers.registry_features import RegistryFeatures
@@ -70,6 +74,7 @@ from rdrf.helpers.utils import (
     de_camelcase,
     location_name,
     make_index_map,
+    mongo_key,
     silk_profile,
 )
 from rdrf.helpers.view_helper import FileErrorHandlingMixin
@@ -82,6 +87,7 @@ from rdrf.models.definition.models import (
     Registry,
     RegistryForm,
 )
+from rdrf.models.rxnorm import RxNormActiveRelease
 from rdrf.patients.query_data import query_patient
 from rdrf.security.security_checks import (
     can_sign_consent,
@@ -95,8 +101,92 @@ from rdrf.services.io.notifications.longitudinal_followups import (
     handle_longitudinal_followups,
 )
 from rdrf.services.rpc.actions import ActionExecutor
+from rdrf.services.rxnorm_answers import (
+    RxNormAnswer,
+    active_catalogue,
+    search_with_snapshots,
+    validate_selection,
+)
+from rdrf.services.rxnorm_search import RxNormSearchUnavailable
 
 logger = logging.getLogger(__name__)
+
+
+def _rxnorm_binding(user, registry, form, patient, context_id, section, cde):
+    return {
+        "user": str(user.pk),
+        "registry": registry.code,
+        "form": str(form.pk),
+        "patient": str(patient.pk),
+        "context": str(context_id),
+        "section": section.code,
+        "cde": cde,
+    }
+
+
+def _rxnorm_section_rows(document, form_name, section_code):
+    for form in (document or {}).get("forms", []):
+        if form.get("name") != form_name:
+            continue
+        for section in form.get("sections", []):
+            if section.get("code") == section_code:
+                cdes = section.get("cdes", [])
+                return cdes if section.get("allow_multiple") else [cdes]
+    return []
+
+
+def _validate_rxnorm_form(form, old_cdes, binding, available, deleted=False):
+    old_by_code = {
+        cde["code"]: cde for cde in old_cdes if isinstance(cde, dict)
+    }
+    valid = True
+    for name, field in form.fields.items():
+        if not isinstance(field.widget, widgets.RxNormWidget):
+            continue
+        code = field.widget.attrs["data-rdrf-rxnorm-cde"]
+        old = old_by_code.get(code, {})
+        old_text = old.get("value") or ""
+        old_metadata = old.get("rxnorm")
+        if deleted:
+            if not available and (old_text or old_metadata):
+                form.add_error(
+                    None,
+                    _(
+                        "Medication search is temporarily unavailable; this row cannot be removed."
+                    ),
+                )
+                valid = False
+            continue
+        if name not in form.cleaned_data:
+            continue
+        text = form.cleaned_data[name]
+        token = form.data.get(form.add_prefix(name) + "_rxnorm", "")
+        try:
+            if token == "free":
+                metadata = None
+            elif token:
+                metadata = validate_selection(
+                    token, {**binding, "cde": code}, text
+                )
+            else:
+                metadata = old_metadata if text == old_text else None
+        except (signing.BadSignature, KeyError, TypeError, ValueError):
+            form.add_error(
+                name, _("The medication selection is invalid. Select it again.")
+            )
+            valid = False
+            continue
+        if not available and (text != old_text or metadata != old_metadata):
+            form.add_error(
+                name,
+                _(
+                    "Medication search is temporarily unavailable. This field cannot be changed."
+                ),
+            )
+            valid = False
+            continue
+        form.cleaned_data[name] = RxNormAnswer(text, metadata)
+    return valid
 
 
 class RDRFContextSwitchError(Exception):
@@ -778,6 +868,8 @@ class FormView(View):
         # the full ids on form eg { "section23": ["form23^^sec01^^CDEName", ... ] , ...}
         section_field_ids_map = {}
         current_dynamic_data = None
+        rxnorm_document = None
+        rxnorm_available = None
 
         for section_model in dd.section_models:
             s = section_model.code
@@ -794,6 +886,40 @@ class FormView(View):
             )
             if not form_class:
                 continue
+            rxnorm_codes = {
+                code
+                for code in section_model.get_elements()
+                if dd.form_cdes[code].widget_name == "RxNormWidget"
+            }
+            has_rxnorm = bool(rxnorm_codes)
+            if has_rxnorm and rxnorm_available is None:
+                try:
+                    database = router.db_for_read(RxNormActiveRelease)
+                    with transaction.atomic(using=database):
+                        active_catalogue()
+                    rxnorm_available = True
+                except (RxNormSearchUnavailable, DatabaseError):
+                    logger.warning(
+                        "RxNorm catalogue unavailable during clinical form validation"
+                    )
+                    rxnorm_available = False
+                if not self.CREATE_MODE:
+                    rxnorm_document = dyn_patient.load_dynamic_data(
+                        registry.code, "cdes", flattened=False
+                    )
+            old_rows = (
+                _rxnorm_section_rows(rxnorm_document, form_obj.name, s)
+                if has_rxnorm
+                else []
+            )
+            binding = {
+                "user": str(request.user.pk),
+                "registry": registry.code,
+                "form": str(form_obj.pk),
+                "patient": str(patient.pk),
+                "context": str(context_id),
+                "section": s,
+            }
             section_elements = section_model.get_elements()
             section_element_map[s] = section_elements
             section_field_ids_map[s] = self._get_field_ids(form_class)
@@ -801,7 +927,16 @@ class FormView(View):
             if not section_model.allow_multiple:
                 form = form_class(request.POST, files=request.FILES)
 
-                if form.is_valid():
+                form_valid = form.is_valid()
+                rxnorm_valid = True
+                if form_valid and has_rxnorm:
+                    rxnorm_valid = _validate_rxnorm_form(
+                        form,
+                        old_rows[0] if old_rows else [],
+                        binding,
+                        rxnorm_available,
+                    )
+                if form_valid and rxnorm_valid:
                     dynamic_data = form.cleaned_data
                     section_info = SectionInfo(
                         s,
@@ -842,9 +977,13 @@ class FormView(View):
                     # request.POST.update(request.FILES)
                     post_copy.update(request.FILES)
 
-                    form_section[s] = form_class(
-                        wrap_uploaded_files(registry_code, post_copy),
-                        request.FILES,
+                    form_section[s] = (
+                        form
+                        if not rxnorm_valid
+                        else form_class(
+                            wrap_uploaded_files(registry_code, post_copy),
+                            request.FILES,
+                        )
                     )
 
             else:
@@ -864,8 +1003,90 @@ class FormView(View):
                     request.POST, files=request.FILES, prefix=prefix
                 )
                 assert formset.prefix == prefix
+                if has_rxnorm:
+                    for row_form in formset.forms[: len(old_rows)]:
+                        row_form.empty_permitted = False
 
-                if formset.is_valid():
+                formset_valid = formset.is_valid()
+                rxnorm_valid = True
+                if formset_valid and has_rxnorm:
+                    if not rxnorm_available and any(
+                        item.get("code") in rxnorm_codes
+                        and (item.get("value") or item.get("rxnorm"))
+                        for row in old_rows[len(formset.forms) :]
+                        if isinstance(row, list)
+                        for item in row
+                        if isinstance(item, dict)
+                    ):
+                        formset._non_form_errors = ErrorList(
+                            [
+                                _(
+                                    "Medication search is temporarily unavailable; existing rows cannot be removed."
+                                )
+                            ]
+                        )
+                        rxnorm_valid = False
+                    for index, row_form in enumerate(formset.forms):
+                        if not hasattr(row_form, "cleaned_data"):
+                            continue
+                        old_row = (
+                            old_rows[index]
+                            if index < len(old_rows)
+                            and isinstance(old_rows[index], list)
+                            else []
+                        )
+                        deleted = row_form.cleaned_data.get("DELETE", False)
+                        if (
+                            deleted
+                            and not rxnorm_available
+                            and any(
+                                item.get("code") in rxnorm_codes
+                                and (item.get("value") or item.get("rxnorm"))
+                                for item in old_row
+                                if isinstance(item, dict)
+                            )
+                        ):
+                            formset._non_form_errors = ErrorList(
+                                [
+                                    _(
+                                        "Medication search is temporarily unavailable; this row cannot be removed."
+                                    )
+                                ]
+                            )
+                            rxnorm_valid = False
+                        if not _validate_rxnorm_form(
+                            row_form,
+                            old_row,
+                            binding,
+                            rxnorm_available,
+                            deleted=deleted,
+                        ):
+                            rxnorm_valid = False
+                            if row_form.cleaned_data.get("DELETE"):
+                                formset._non_form_errors = ErrorList(
+                                    [
+                                        _(
+                                            "Medication search is temporarily unavailable; this row cannot be removed."
+                                        )
+                                    ]
+                                )
+                        if not deleted:
+                            for item in old_row:
+                                if (
+                                    not isinstance(item, dict)
+                                    or item.get("code") not in rxnorm_codes
+                                ):
+                                    continue
+                                key = mongo_key(form_obj.name, s, item["code"])
+                                if key not in row_form.fields:
+                                    value = item.get("value")
+                                    row_form.cleaned_data[key] = (
+                                        RxNormAnswer(value, item.get("rxnorm"))
+                                        if value is not None
+                                        else None
+                                    )
+
+                if formset_valid and rxnorm_valid:
                     dynamic_data = formset.cleaned_data  # a list of values
                     to_remove = [
                         i for i, d in enumerate(dynamic_data) if d.get("DELETE")
@@ -913,8 +1134,12 @@ class FormView(View):
                     for e in formset.errors:
                         error_count += 1
                         all_errors.append(e)
-                    form_section[s] = form_set_class(
-                        request.POST, request.FILES, prefix=prefix
+                    form_section[s] = (
+                        formset
+                        if not rxnorm_valid
+                        else form_set_class(
+                            request.POST, request.FILES, prefix=prefix
+                        )
                     )
 
         current_position = None
@@ -1491,6 +1716,94 @@ class FormView(View):
             return "rdrf_cdes/form_readonly.html"
 
         return "rdrf_cdes/form.html"
+
+
+class RxNormSearchView(View):
+    def post(self, request, registry_code, form_id, patient_id, context_id):
+        user = request.user
+        if not user.is_authenticated or not user.is_active or user.is_locked:
+            raise PermissionDenied
+        registry = get_object_or_404(Registry, code=registry_code)
+        registry_form = get_object_or_404(
+            RegistryForm, pk=form_id, registry=registry
+        )
+        patient = get_object_or_permission_denied(Patient, pk=patient_id)
+        security_check_user_patient(user, patient)
+        form_view = FormView()
+        form_view.registry_permissions_check(
+            request, registry_code, form_id, patient_id, context_id
+        )
+        if (
+            user.is_working_group_staff
+            or user.is_readonly(registry_form)
+            or not user.get_form_permission(registry_form).can_view()
+            or not patient.in_registry(registry_code)
+            or not registry_form.applicable_to(patient)
+            or not consent_check(registry, user, patient, "see_patient")
+        ):
+            raise PermissionDenied
+        if context_id == "add":
+            result = form_view._enable_context_creation_after_save(
+                request, registry_code, form_id, patient_id
+            )
+            if result is not None:
+                raise PermissionDenied
+        else:
+            try:
+                RDRFContextManager(registry).get_context(context_id, patient)
+            except RDRFContextError:
+                raise PermissionDenied from None
+
+        definitions = DataDefinitions(registry_form)
+        section = next(
+            (
+                s
+                for s in definitions.section_models
+                if s.code == request.POST.get("section")
+            ),
+            None,
+        )
+        cde_code = request.POST.get("cde", "")
+        if section is None or cde_code not in section.get_elements():
+            raise PermissionDenied
+        form_class = create_form_class_for_section(
+            registry,
+            definitions,
+            registry_form,
+            section,
+            injected_model="Patient",
+            injected_model_id=patient.pk,
+            is_superuser=user.is_superuser,
+            user_groups=user.groups.all(),
+            patient_model=patient,
+        )
+        if not form_class or not any(
+            isinstance(field.widget, widgets.RxNormWidget)
+            and field.widget.attrs.get("data-rdrf-rxnorm-cde") == cde_code
+            for field in form_class.base_fields.values()
+        ):
+            raise PermissionDenied
+        binding = _rxnorm_binding(
+            user,
+            registry,
+            registry_form,
+            patient,
+            context_id,
+            section,
+            cde_code,
+        )
+        try:
+            results = search_with_snapshots(request.POST.get("q", ""), binding)
+        except ValueError:
+            return JsonResponse({"error": "Invalid search query."}, status=400)
+        except (RxNormSearchUnavailable, DatabaseError):
+            logger.warning("RxNorm catalogue unavailable during search")
+            return JsonResponse(
+                {"error": "The RxNorm catalogue is unavailable."}, status=503
+            )
+        response = JsonResponse({"results": results})
+        response["Cache-Control"] = "no-store"
+        return response
 
 
 class ReadOnlyFormView(FormView):

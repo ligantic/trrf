@@ -32,6 +32,7 @@ from registry.patients.models import (
 )
 
 from rdrf.db.contexts_api import RDRFContextManager
+from rdrf.db.dynamic_data import DynamicDataWrapper
 from rdrf.forms.dynamic.fields import FileTypeRestrictedFileField
 from rdrf.models.definition.models import (
     ClinicalData,
@@ -58,6 +59,15 @@ from rdrf.forms.widgets.widgets import (
     TimeWidget,
 )
 from rdrf.helpers.registry_features import RegistryFeatures
+from rdrf.models.rxnorm import (
+    RxNormActiveRelease,
+    RxNormConcept,
+    RxNormImport,
+    RxNormRelationship,
+    RxNormRelease,
+    RxNormSearchName,
+)
+from rdrf.services.rxnorm_import import _activate_release
 
 AUTH_BACKEND = "django.contrib.auth.backends.ModelBackend"
 
@@ -204,6 +214,310 @@ class ClinicalFormPageTest(TestCase):
         response = self.client.get(self.url)
         self.assertEqual(response.status_code, 200)
         return response.content.decode()
+
+    def _rxnorm_setup(self):
+        cde = CommonDataElement.objects.get(code="CAP07Q2")
+        cde.widget_name = "RxNormWidget"
+        cde.save(update_fields=["widget_name"])
+        release = RxNormRelease.objects.create(
+            source_identifier="release-one",
+            identity_source="test",
+            checksum_sha256="a" * 64,
+            status=RxNormRelease.Status.ACTIVE,
+            relationships_complete=True,
+        )
+        RxNormActiveRelease.objects.create(release=release)
+        ingredient = RxNormConcept.objects.create(
+            release=release, rxcui="1", canonical_name="ingredient", tty="IN"
+        )
+        brand = RxNormConcept.objects.create(
+            release=release, rxcui="2", canonical_name="Brand", tty="BN"
+        )
+        RxNormSearchName.objects.create(
+            release=release,
+            concept=brand,
+            rxaui="2",
+            name="Brand",
+            normalized_name="brand",
+            tty="BN",
+        )
+        RxNormRelationship.objects.create(
+            release=release,
+            source=brand,
+            target=ingredient,
+            rela="tradename_of",
+            rui="r1",
+        )
+        return release
+
+    def _rxnorm_search(self):
+        url = reverse(
+            "rxnorm_search",
+            args=[
+                self.registry.code,
+                self.form.pk,
+                self.patient.pk,
+                self.context.pk,
+            ],
+        )
+        return self.client.post(
+            url, {"q": "bra", "section": "CAP07MULTI", "cde": "CAP07Q2"}
+        )
+
+    def _rxnorm_post(self, rows, other="unchanged"):
+        data = {
+            "ClinicalModule____CAP07SEC____CAP07Q1": other,
+            "formset_CAP07MULTI-TOTAL_FORMS": str(len(rows)),
+            "formset_CAP07MULTI-INITIAL_FORMS": str(len(rows)),
+            "formset_CAP07MULTI-MIN_NUM_FORMS": "0",
+            "formset_CAP07MULTI-MAX_NUM_FORMS": "1000",
+        }
+        for index, row in enumerate(rows):
+            name = f"formset_CAP07MULTI-{index}-ClinicalModule____CAP07MULTI____CAP07Q2"
+            data[name] = row.get("text", "")
+            data[name + "_rxnorm"] = row.get("token", "")
+            if row.get("delete"):
+                data[f"formset_CAP07MULTI-{index}-DELETE"] = "on"
+        return self.client.post(self.url, data)
+
+    def _rxnorm_rows(self):
+        doc = DynamicDataWrapper(
+            self.patient, rdrf_context_id=self.context.pk
+        ).load_dynamic_data(self.registry.code, "cdes", flattened=False)
+        sections = doc["forms"][0]["sections"]
+        return next(s["cdes"] for s in sections if s["code"] == "CAP07MULTI")
+
+    def test_rxnorm_widget_offers_free_text_in_suggestions(self):
+        self._rxnorm_setup()
+        page = self._get_page()
+        self.assertIn("data-rdrf-rxnorm-results", page)
+        self.assertIn('data-rdrf-rxnorm-status role="status"', page)
+        self.assertNotIn("data-rdrf-rxnorm-free", page)
+
+    def test_rxnorm_snapshot_survives_activation_and_repeatable_removal(self):
+        old_release = self._rxnorm_setup()
+        response = self._rxnorm_search()
+        self.assertEqual(response.status_code, 200)
+        token = response.json()["results"][0]["token"]
+        new_release = RxNormRelease.objects.create(
+            source_identifier="release-two",
+            identity_source="test",
+            checksum_sha256="b" * 64,
+            status=RxNormRelease.Status.READY,
+            relationships_complete=True,
+        )
+        attempt = RxNormImport.objects.create(
+            mode=RxNormImport.Mode.FULL_REBUILD
+        )
+        _activate_release(new_release, attempt, {}, "default")
+        self.assertFalse(old_release.concepts.exists())
+        response = self._rxnorm_post(
+            [{"text": "free text"}, {"text": "Brand", "token": token}]
+        )
+        self.assertEqual(response.status_code, 200)
+        rows = self._rxnorm_rows()
+        self.assertEqual(rows[0][0]["value"], "free text")
+        self.assertNotIn("rxnorm", rows[0][0])
+        snapshot = rows[1][0]["rxnorm"]
+        self.assertEqual(snapshot["concept"]["rxcui"], "2")
+        self.assertEqual(
+            snapshot["release"]["source_identifier"], "release-one"
+        )
+        self.assertEqual(snapshot["relationships"][0]["target"]["rxcui"], "1")
+        self._rxnorm_post(
+            [{"text": "free text", "delete": True}, {"text": "Brand"}]
+        )
+        rows = self._rxnorm_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0]["rxnorm"], snapshot)
+
+    def test_rxnorm_outage_blocks_changes_but_preserves_other_fields(self):
+        release = self._rxnorm_setup()
+        token = self._rxnorm_search().json()["results"][0]["token"]
+        self._rxnorm_post([{"text": "Brand", "token": token}])
+        original = self._rxnorm_rows()[0][0]
+        release.relationships_complete = False
+        release.save(update_fields=["relationships_complete"])
+        self.assertEqual(self._rxnorm_search().status_code, 503)
+        response = self._rxnorm_post([{"text": "Brand"}], other="updated")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self._rxnorm_rows()[0][0], original)
+        doc = DynamicDataWrapper(
+            self.patient, rdrf_context_id=self.context.pk
+        ).load_dynamic_data(self.registry.code, "cdes", flattened=True)
+        self.assertEqual(
+            doc["ClinicalModule____CAP07SEC____CAP07Q1"], "updated"
+        )
+        response = self._rxnorm_post([{"text": "different"}], other="not saved")
+        self.assertContains(response, "This field cannot be changed")
+        self.assertEqual(self._rxnorm_rows()[0][0], original)
+        response = self._rxnorm_post([{"text": "Brand", "token": "free"}])
+        self.assertContains(response, "This field cannot be changed")
+        response = self._rxnorm_post([{"text": "Brand", "delete": True}])
+        self.assertContains(response, "this row cannot be removed")
+        response = self._rxnorm_post([])
+        self.assertContains(response, "existing rows cannot be removed")
+        self.assertEqual(self._rxnorm_rows()[0][0], original)
+
+    def test_rxnorm_selection_is_authenticated_and_not_forgeable(self):
+        self._rxnorm_setup()
+        token = self._rxnorm_search().json()["results"][0]["token"]
+        response = self._rxnorm_post([{"text": "different", "token": token}])
+        self.assertContains(response, "selection is invalid")
+        response = self._rxnorm_post(
+            [{"text": "Brand", "token": token + "tampered"}]
+        )
+        self.assertContains(response, "selection is invalid")
+        self._rxnorm_post([{"text": "Brand", "token": token}])
+        self._rxnorm_post([{"text": "Brand", "token": "free"}])
+        self.assertEqual(self._rxnorm_rows()[0][0]["value"], "Brand")
+        self.assertNotIn("rxnorm", self._rxnorm_rows()[0][0])
+        self.client.logout()
+        self.assertIn(self._rxnorm_search().status_code, (302, 403))
+
+    def test_rxnorm_single_section_and_cross_field_token(self):
+        self._rxnorm_setup()
+        self.cde.widget_name = "RxNormWidget"
+        self.cde.save(update_fields=["widget_name"])
+        url = reverse(
+            "rxnorm_search",
+            args=[
+                self.registry.code,
+                self.form.pk,
+                self.patient.pk,
+                self.context.pk,
+            ],
+        )
+        result = self.client.post(
+            url, {"q": "bra", "section": "CAP07SEC", "cde": "CAP07Q1"}
+        )
+        token = result.json()["results"][0]["token"]
+        response = self._rxnorm_post([{"text": "Brand", "token": token}])
+        self.assertContains(response, "selection is invalid")
+        data = {
+            "ClinicalModule____CAP07SEC____CAP07Q1": "Brand",
+            "ClinicalModule____CAP07SEC____CAP07Q1_rxnorm": token,
+            "formset_CAP07MULTI-TOTAL_FORMS": "0",
+            "formset_CAP07MULTI-INITIAL_FORMS": "0",
+        }
+        self.assertEqual(self.client.post(self.url, data).status_code, 200)
+        document = DynamicDataWrapper(
+            self.patient, rdrf_context_id=self.context.pk
+        ).load_dynamic_data(self.registry.code, "cdes", flattened=False)
+        section = next(
+            s
+            for s in document["forms"][0]["sections"]
+            if s["code"] == "CAP07SEC"
+        )
+        self.assertEqual(section["cdes"][0]["value"], "Brand")
+        self.assertEqual(section["cdes"][0]["rxnorm"]["concept"]["rxcui"], "2")
+        data["ClinicalModule____CAP07SEC____CAP07Q1_rxnorm"] = ""
+        self.client.post(self.url, data)
+        document = DynamicDataWrapper(
+            self.patient, rdrf_context_id=self.context.pk
+        ).load_dynamic_data(self.registry.code, "cdes", flattened=False)
+        section = next(
+            s
+            for s in document["forms"][0]["sections"]
+            if s["code"] == "CAP07SEC"
+        )
+        self.assertEqual(section["cdes"][0]["rxnorm"]["concept"]["rxcui"], "2")
+
+    def test_rxnorm_cde_configuration_rejects_non_string_and_range(self):
+        self._rxnorm_setup()
+        cde = CommonDataElement.objects.get(code="CAP07Q2")
+        cde.datatype = "integer"
+        with self.assertRaises(ValidationError):
+            cde.full_clean()
+        cde.datatype = "string"
+        cde.allow_multiple = True
+        with self.assertRaises(ValidationError):
+            cde.full_clean()
+
+    def test_rxnorm_search_rejects_unconfigured_field_and_foreign_context(self):
+        self._rxnorm_setup()
+        url = reverse(
+            "rxnorm_search",
+            args=[
+                self.registry.code,
+                self.form.pk,
+                self.patient.pk,
+                self.context.pk,
+            ],
+        )
+        response = self.client.post(
+            url, {"q": "bra", "section": "CAP07SEC", "cde": "CAP07Q1"}
+        )
+        self.assertEqual(response.status_code, 403)
+        other = Patient.objects.create(
+            consent=True,
+            date_of_birth="2014-01-01",
+            family_name="Other",
+            given_names="Patient",
+        )
+        other.rdrf_registry.set([self.registry])
+        other_context = RDRFContextManager(
+            self.registry
+        ).get_or_create_default_context(other)
+        url = reverse(
+            "rxnorm_search",
+            args=[
+                self.registry.code,
+                self.form.pk,
+                self.patient.pk,
+                other_context.pk,
+            ],
+        )
+        response = self.client.post(
+            url, {"q": "bra", "section": "CAP07MULTI", "cde": "CAP07Q2"}
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_rxnorm_unrendered_field_survives_repeatable_section_save(self):
+        release = self._rxnorm_setup()
+        token = self._rxnorm_search().json()["results"][0]["token"]
+        self._rxnorm_post([{"text": "Brand", "token": token}])
+        original = self._rxnorm_rows()[0][0]
+        CommonDataElement.objects.create(
+            code="CAP07Q3",
+            name="Other field",
+            abbreviated_name="Other",
+            datatype="string",
+        )
+        section = Section.objects.get(code="CAP07MULTI")
+        section.elements = "CAP07Q2,CAP07Q3"
+        section.save(update_fields=["elements"])
+        from rdrf.views.form_view import create_form_class_for_section
+
+        def hide_rxnorm(*args, **kwargs):
+            form_class = create_form_class_for_section(*args, **kwargs)
+            if form_class:
+                for name, field in list(form_class.base_fields.items()):
+                    if field.cde.code == "CAP07Q2":
+                        del form_class.base_fields[name]
+            return form_class
+
+        data = {
+            "ClinicalModule____CAP07SEC____CAP07Q1": "other",
+            "formset_CAP07MULTI-TOTAL_FORMS": "1",
+            "formset_CAP07MULTI-INITIAL_FORMS": "1",
+            "formset_CAP07MULTI-0-ClinicalModule____CAP07MULTI____CAP07Q3": "updated",
+        }
+        release.relationships_complete = False
+        release.save(update_fields=["relationships_complete"])
+        with patch(
+            "rdrf.views.form_view.create_form_class_for_section",
+            side_effect=hide_rxnorm,
+        ):
+            response = self.client.post(self.url, data)
+        self.assertEqual(response.status_code, 200)
+        row = self._rxnorm_rows()[0]
+        self.assertEqual(
+            next(c for c in row if c["code"] == "CAP07Q2"), original
+        )
+        self.assertEqual(
+            next(c for c in row if c["code"] == "CAP07Q3")["value"], "updated"
+        )
 
     def test_read_only_route_renders_without_creating_default_context(self):
         with patch.object(

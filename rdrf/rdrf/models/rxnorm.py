@@ -23,6 +23,8 @@ class RxNormRelease(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     activated_at = models.DateTimeField(null=True, blank=True)
     counts = models.JSONField(default=dict, blank=True)
+    relationships_complete = models.BooleanField(default=False)
+    catalog_data_retained = models.BooleanField(default=True)
 
     class Meta:
         verbose_name = _("RxNorm release")
@@ -77,6 +79,7 @@ class RxNormConcept(models.Model):
     rxcui = models.CharField(max_length=50)
     canonical_name = models.TextField()
     tty = models.CharField(max_length=10)
+    suppression = models.CharField(max_length=1, default="N")
 
     class Meta:
         verbose_name = _("RxNorm concept")
@@ -105,6 +108,7 @@ class RxNormSearchName(models.Model):
     rxaui = models.CharField(max_length=50)
     name = models.TextField()
     tty = models.CharField(max_length=10)
+    suppression = models.CharField(max_length=1, default="N")
     normalized_name = models.TextField()
 
     class Meta:
@@ -137,6 +141,56 @@ class RxNormSearchName(models.Model):
                             "The concept must belong to the same release."
                         )
                     }
+                )
+
+
+class RxNormRelationship(models.Model):
+    release = models.ForeignKey(
+        RxNormRelease, on_delete=models.CASCADE, related_name="relationships"
+    )
+    source = models.ForeignKey(
+        RxNormConcept,
+        on_delete=models.CASCADE,
+        related_name="outgoing_relationships",
+    )
+    target = models.ForeignKey(
+        RxNormConcept,
+        on_delete=models.CASCADE,
+        related_name="incoming_relationships",
+    )
+    rela = models.CharField(max_length=100)
+    rui = models.CharField(max_length=50)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["release", "rui"], name="rxnorm_relation_release_rui"
+            )
+        ]
+        indexes = [
+            models.Index(
+                fields=["release", "source", "rela"],
+                name="rxnorm_relation_source",
+            ),
+            models.Index(
+                fields=["release", "target", "rela"],
+                name="rxnorm_relation_target",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        for field in ("source", "target"):
+            concept_id = getattr(self, f"{field}_id")
+            if (
+                concept_id
+                and self.release_id
+                and not RxNormConcept.objects.filter(
+                    pk=concept_id, release_id=self.release_id
+                ).exists()
+            ):
+                raise ValidationError(
+                    {field: _("The concept must belong to the same release.")}
                 )
 
 

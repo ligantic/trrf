@@ -18,6 +18,7 @@ from rdrf.helpers.utils import (
     silk_profile,
 )
 from rdrf.models.definition.models import ClinicalData
+from rdrf.services.rxnorm_answers import RxNormAnswer
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +314,12 @@ class FormDataParser:
                     # be deleted
                     value = self._get_fs_value(value)
 
+                if isinstance(value, RxNormAnswer):
+                    if value.rxnorm_metadata is None:
+                        cde_dict.pop("rxnorm", None)
+                    else:
+                        cde_dict["rxnorm"] = value.rxnorm_metadata
+                    value = str(value)
                 cde_dict["value"] = value
 
         for (
@@ -373,7 +380,17 @@ class FormDataParser:
 
                     value = self._parse_value(value)
 
-                    cde_dict = {"code": cde_model.code, "value": value}
+                    cde_dict = {
+                        "code": cde_model.code,
+                        "value": str(value)
+                        if isinstance(value, RxNormAnswer)
+                        else value,
+                    }
+                    if (
+                        isinstance(value, RxNormAnswer)
+                        and value.rxnorm_metadata is not None
+                    ):
+                        cde_dict["rxnorm"] = value.rxnorm_metadata
                     item.append(cde_dict)
             items.append(item)
 

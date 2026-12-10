@@ -363,6 +363,25 @@ class FieldFactory:
 
         """
         options = self._get_field_options()
+        if self.cde.widget_name == "RxNormWidget":
+            if (
+                self.cde.datatype != CDEDataTypes.STRING
+                or self.cde.pv_group
+                or self.cde.allow_multiple
+                or self.cde.calculation
+            ):
+                raise ValueError(
+                    "RxNormWidget requires a single free-text string CDE."
+                )
+            options["widget"] = widgets.RxNormWidget(
+                attrs={
+                    "data-rdrf-rxnorm-section": self.section.code,
+                    "data-rdrf-rxnorm-cde": self.cde.code,
+                    "autocomplete": "off",
+                }
+            )
+            options["strip"] = False
+            return django.forms.CharField(**options)
         if self._is_dropdown():
             choices = self._get_permitted_value_choices()
             options["choices"] = choices

@@ -63,6 +63,37 @@ class TextAreaWidget(Textarea):
         return {CDEDataTypes.STRING}
 
 
+class RxNormWidget(widgets.TextInput):
+    @staticmethod
+    def usable_for_types():
+        return {CDEDataTypes.STRING}
+
+    def render(self, name, value, attrs=None, renderer=None):
+        text = super().render(name, value, attrs, renderer)
+        token = getattr(value, "rxnorm_token", "")
+        hidden = HiddenInput().render(
+            name + "_rxnorm", token, renderer=renderer
+        )
+        return format_html(
+            "<div data-rdrf-rxnorm>{}{}<div data-rdrf-rxnorm-results></div>"
+            '<div data-rdrf-rxnorm-status role="status"></div></div>',
+            text,
+            hidden,
+        )
+
+    def value_from_datadict(self, data, files, name):
+        value = super().value_from_datadict(data, files, name)
+        if value is None:
+            return value
+
+        class SubmittedText(str):
+            rxnorm_token: str
+
+        result = SubmittedText(value)
+        result.rxnorm_token = data.get(name + "_rxnorm", "")
+        return result
+
+
 class OtherPleaseSpecifyWidget(MultiWidget):
     @staticmethod
     def usable_for_types():

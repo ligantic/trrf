@@ -1008,6 +1008,54 @@
   color: var(--color-text-secondary);
 }
 
+[data-rdrf-rxnorm] {
+  position: relative;
+}
+
+[data-rdrf-rxnorm-results] .ui-autocomplete.ui-menu {
+  background: var(--color-surface-primary);
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-md);
+  box-shadow: var(--elevation-md);
+  box-sizing: border-box;
+  color: var(--color-text-primary);
+  font-family: "Work Sans", var(--font-body);
+  font-size: 14px;
+  line-height: 20px;
+  max-height: min(24rem, 50vh);
+  max-width: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: var(--space-1);
+}
+
+[data-rdrf-rxnorm-results] .ui-menu .ui-menu-item-wrapper {
+  border: 0;
+  border-radius: var(--radius-sm);
+  margin: 0;
+  overflow-wrap: anywhere;
+  padding: var(--space-2) var(--space-3);
+}
+
+[data-rdrf-rxnorm-results] .ui-menu .ui-menu-item-wrapper.ui-state-active {
+  background: var(--color-accent-bg-subtle);
+  border: 0;
+  color: var(--color-text-heading);
+  margin: 0;
+}
+
+[data-rdrf-rxnorm-results] .ui-menu-item:first-child .ui-menu-item-wrapper {
+  color: var(--color-accent-strong);
+  font-weight: 500;
+}
+
+[data-rdrf-rxnorm-status]:not(:empty) {
+  color: var(--color-text-secondary);
+  font-size: 14px;
+  line-height: 20px;
+  margin-top: var(--space-2);
+}
+
 .rdrf-capture-block .rdrf-duration-widget {
   display: grid;
   gap: var(--space-5);

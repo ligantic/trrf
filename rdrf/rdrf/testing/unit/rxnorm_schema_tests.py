@@ -12,6 +12,7 @@ from rdrf.models.rxnorm import (
     RxNormActiveRelease,
     RxNormConcept,
     RxNormImport,
+    RxNormRelationship,
     RxNormRelease,
     RxNormSearchName,
 )
@@ -79,6 +80,23 @@ class RxNormSchemaTests(TestCase):
         )
         with self.assertRaises(ValidationError):
             name.full_clean()
+
+    def test_relationship_rejects_concepts_from_different_releases(self):
+        other = RxNormConcept.objects.create(
+            release=self.other_release,
+            rxcui="456",
+            canonical_name="other",
+            tty="BN",
+        )
+        relationship = RxNormRelationship(
+            release=self.release,
+            source=other,
+            target=self.concept,
+            rela="tradename_of",
+            rui="1",
+        )
+        with self.assertRaises(ValidationError):
+            relationship.full_clean()
 
     def test_active_pointer_is_a_singleton(self):
         RxNormActiveRelease.objects.create(release=self.release)

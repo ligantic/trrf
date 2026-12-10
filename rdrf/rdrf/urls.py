@@ -305,6 +305,11 @@ patterns += [
         name="xnat_scans_lookup",
     ),
     re_path(
+        r"^(?P<registry_code>\w+)/forms/(?P<form_id>\w+)/(?P<patient_id>\d+)/(?P<context_id>add|\d+)/rxnorm/?$",
+        form_view.RxNormSearchView.as_view(),
+        name="rxnorm_search",
+    ),
+    re_path(
         r"^(?P<registry_code>\w+)/forms/(?P<form_id>\w+)/(?P<patient_id>\d+)/(?P<context_id>add)/?$",
         form_view.FormView.as_view(),
         name="form_add",

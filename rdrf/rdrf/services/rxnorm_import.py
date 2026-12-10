@@ -13,12 +13,14 @@ from urllib.parse import urljoin, urlparse
 import requests
 from dateutil.relativedelta import relativedelta
 from django.db import IntegrityError, connections, transaction
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 
 from rdrf.models.rxnorm import (
     RxNormActiveRelease,
     RxNormConcept,
     RxNormImport,
+    RxNormRelationship,
     RxNormRelease,
     RxNormSearchName,
 )
@@ -27,8 +29,23 @@ RELEASES_URL = "https://uts-ws.nlm.nih.gov/releases"
 DOWNLOAD_API_URL = "https://uts-ws.nlm.nih.gov/download"
 RELEASE_TYPE = "RxNorm Full Monthly Release"
 CANONICAL_TTYS = {"IN", "PIN", "MIN", "BN", "SCD", "SBD"}
+GRAPH_TTYS = CANONICAL_TTYS | {"SCDC"}
 ALIAS_TTYS = {"SY", "TMSY", "PSN"}
 ALL_TTYS = CANONICAL_TTYS | ALIAS_TTYS
+GRAPH_RELATIONSHIPS = {
+    ("BN", "tradename_of", "IN"),
+    ("BN", "has_precise_ingredient", "PIN"),
+    ("MIN", "has_part", "IN"),
+    ("MIN", "has_part", "PIN"),
+    ("PIN", "form_of", "IN"),
+    ("SCD", "has_ingredients", "MIN"),
+    ("SCD", "consists_of", "SCDC"),
+    ("SBD", "consists_of", "SCDC"),
+    ("SBD", "has_ingredient", "BN"),
+    ("SBD", "tradename_of", "SCD"),
+    ("SCDC", "has_ingredient", "IN"),
+    ("SCDC", "has_precise_ingredient", "PIN"),
+}
 MAX_ARCHIVE_BYTES = 2 * 1024**3
 MAX_RRF_BYTES = 4 * 1024**3
 MAX_TOTAL_UNCOMPRESSED_BYTES = 16 * 1024**3
@@ -214,7 +231,7 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def find_rxnconso_member(archive):
+def _find_rrf_member(archive, filename):
     members = []
     for info in archive.infolist():
         path = PurePosixPath(info.filename)
@@ -222,24 +239,28 @@ def find_rxnconso_member(archive):
             raise RxNormImportError("Archive contains an unsafe member path.")
         if (
             len(path.parts) >= 2
-            and path.parts[-2:] == ("rrf", "RXNCONSO.RRF")
+            and path.parts[-2:] == ("rrf", filename)
             and "prescribe" not in {part.lower() for part in path.parts}
         ):
             members.append(info)
     if len(members) != 1:
         raise RxNormImportError(
-            "Archive must contain exactly one full-release rrf/RXNCONSO.RRF."
+            f"Archive must contain exactly one full-release rrf/{filename}."
         )
     member = members[0]
     if member.file_size > MAX_RRF_BYTES:
         raise RxNormImportError(
-            "RXNCONSO.RRF exceeds the configured size limit."
+            f"{filename} exceeds the configured size limit."
         )
     if member.file_size and not member.compress_size:
-        raise RxNormImportError("RXNCONSO.RRF has an invalid compression size.")
+        raise RxNormImportError(f"{filename} has an invalid compression size.")
     if member.compress_size and member.file_size / member.compress_size > 1000:
-        raise RxNormImportError("RXNCONSO.RRF compression ratio is excessive.")
+        raise RxNormImportError(f"{filename} compression ratio is excessive.")
     return member
+
+
+def find_rxnconso_member(archive):
+    return _find_rrf_member(archive, "RXNCONSO.RRF")
 
 
 def _check_release_directory(member, release_date):
@@ -254,7 +275,7 @@ def _check_release_directory(member, release_date):
         )
 
 
-def _row_fields(line, member_name, line_number):
+def _row_fields(line, member_name, line_number, field_count=RRF_FIELD_COUNT):
     if "\x00" in line:
         raise RxNormImportError(
             f"{member_name}, line {line_number}: NUL byte found."
@@ -265,9 +286,9 @@ def _row_fields(line, member_name, line_number):
             f"{member_name}, line {line_number}: missing trailing pipe."
         )
     fields = row[:-1].split("|")
-    if len(fields) != RRF_FIELD_COUNT:
+    if len(fields) != field_count:
         raise RxNormImportError(
-            f"{member_name}, line {line_number}: expected 18 fields, "
+            f"{member_name}, line {line_number}: expected {field_count} fields, "
             f"found {len(fields)}."
         )
     return fields
@@ -278,7 +299,7 @@ def _selected(fields):
         fields[1] == "ENG"
         and fields[11] == "RXNORM"
         and fields[12] in ALL_TTYS
-        and fields[16] == "N"
+        and fields[16] in ("N", "O")
     )
 
 
@@ -286,7 +307,7 @@ def _normalized_name(name):
     return unicodedata.normalize("NFKC", name).strip().casefold()
 
 
-def _iter_rows(archive, member):
+def _iter_rows(archive, member, field_count=RRF_FIELD_COUNT):
     try:
         with (
             archive.open(member) as binary_file,
@@ -297,7 +318,9 @@ def _iter_rows(archive, member):
             for line_number, line in enumerate(text, 1):
                 yield (
                     line_number,
-                    _row_fields(line, member.filename, line_number),
+                    _row_fields(
+                        line, member.filename, line_number, field_count
+                    ),
                 )
     except UnicodeDecodeError:
         raise RxNormImportError(
@@ -321,65 +344,137 @@ def _batches(items, size=BATCH_SIZE):
 
 
 def _stage_concepts(archive, member, release, database, progress_callback=None):
-    counts = {tty: 0 for tty in sorted(CANONICAL_TTYS)}
+    counts = {tty: 0 for tty in sorted(GRAPH_TTYS)}
     staged_count = 0
-    for rows in _batches(
-        fields
-        for _, fields in _iter_rows(archive, member)
-        if _selected(fields) and fields[12] in CANONICAL_TTYS
-    ):
-        concepts = {}
-        for fields in rows:
-            rxcui, rxaui, name, tty = (
-                fields[0],
-                fields[7],
-                fields[14],
-                fields[12],
+    for suppression in ("N", "O"):
+        for rows in _batches(
+            fields
+            for _, fields in _iter_rows(archive, member)
+            if (
+                fields[1] == "ENG"
+                and fields[11] == "RXNORM"
+                and fields[12] in GRAPH_TTYS
+                and fields[16] == suppression
             )
-            if not rxcui or not rxaui or not name:
-                raise RxNormImportError(
-                    f"{member.filename}: selected canonical atom is missing "
-                    "an identifier or name."
-                )
-            previous = concepts.get(rxcui)
-            if previous:
-                raise RxNormImportError(
-                    f"{member.filename}: conflicting canonical rows for RXCUI "
-                    f"{rxcui}."
-                )
-            concepts[rxcui] = (name, tty)
-        existing_ids = list(concepts)
-        if (
-            RxNormConcept.objects.using(database)
-            .filter(release=release, rxcui__in=existing_ids)
-            .exists()
         ):
-            raise RxNormImportError(
-                f"{member.filename}: duplicate canonical RXCUI across rows."
+            concepts = {}
+            for fields in rows:
+                rxcui, rxaui, name, tty = (
+                    fields[0],
+                    fields[7],
+                    fields[14],
+                    fields[12],
+                )
+                if not rxcui or not rxaui or not name:
+                    raise RxNormImportError(
+                        f"{member.filename}: selected canonical atom is missing "
+                        "an identifier or name."
+                    )
+                if rxcui in concepts:
+                    if suppression == "N":
+                        raise RxNormImportError(
+                            f"{member.filename}: conflicting canonical rows for RXCUI "
+                            f"{rxcui}."
+                        )
+                    continue
+                concepts[rxcui] = (name, tty)
+            existing_ids = set(
+                RxNormConcept.objects.using(database)
+                .filter(release=release, rxcui__in=concepts)
+                .values_list("rxcui", flat=True)
+            )
+            if existing_ids and suppression == "N":
+                raise RxNormImportError(
+                    f"{member.filename}: duplicate canonical RXCUI across rows."
+                )
+            for rxcui in existing_ids:
+                del concepts[rxcui]
+            try:
+                RxNormConcept.objects.using(database).bulk_create(
+                    [
+                        RxNormConcept(
+                            release=release,
+                            rxcui=rxcui,
+                            canonical_name=name,
+                            tty=tty,
+                            suppression=suppression,
+                        )
+                        for rxcui, (name, tty) in concepts.items()
+                    ],
+                    batch_size=BATCH_SIZE,
+                )
+            except IntegrityError:
+                raise RxNormImportError(
+                    f"{member.filename}: duplicate canonical RXCUI detected."
+                ) from None
+            for _, tty in concepts.values():
+                counts[tty] += 1
+            staged_count += len(concepts)
+            if progress_callback:
+                progress_callback("concepts", staged_count)
+    return counts
+
+
+def _stage_relationships(
+    archive, member, release, database, progress_callback=None
+):
+    count = 0
+    records_seen = 0
+    for rows in _batches(
+        (line_number, fields)
+        for line_number, fields in _iter_rows(archive, member, field_count=16)
+        if fields[10] == "RXNORM"
+        and fields[14] in ("", "N")
+        and fields[2] == fields[6] == "CUI"
+        and fields[7] in {relation[1] for relation in GRAPH_RELATIONSHIPS}
+    ):
+        records_seen += len(rows)
+        rxcuis = {fields[0] for _, fields in rows} | {
+            fields[4] for _, fields in rows
+        }
+        concepts = {
+            concept.rxcui: concept
+            for concept in RxNormConcept.objects.using(database).filter(
+                release=release, rxcui__in=rxcuis
+            )
+        }
+        relationships = []
+        for line_number, fields in rows:
+            target = concepts.get(fields[0])
+            source = concepts.get(fields[4])
+            if source is None or target is None:
+                continue
+            if (source.tty, fields[7], target.tty) not in GRAPH_RELATIONSHIPS:
+                continue
+            if not fields[8]:
+                raise RxNormImportError(
+                    f"{member.filename}, line {line_number}: missing relationship identifier."
+                )
+            relationships.append(
+                RxNormRelationship(
+                    release=release,
+                    source=source,
+                    target=target,
+                    rela=fields[7],
+                    rui=fields[8],
+                )
             )
         try:
-            RxNormConcept.objects.using(database).bulk_create(
-                [
-                    RxNormConcept(
-                        release=release,
-                        rxcui=rxcui,
-                        canonical_name=name,
-                        tty=tty,
-                    )
-                    for rxcui, (name, tty) in concepts.items()
-                ],
-                batch_size=BATCH_SIZE,
+            RxNormRelationship.objects.using(database).bulk_create(
+                relationships, batch_size=BATCH_SIZE
             )
         except IntegrityError:
             raise RxNormImportError(
-                f"{member.filename}: duplicate canonical RXCUI detected."
+                f"{member.filename}: duplicate relationship identifier."
             ) from None
-        for _, tty in concepts.values():
-            counts[tty] += 1
-        staged_count += len(concepts)
+        count += len(relationships)
         if progress_callback:
-            progress_callback("concepts", staged_count)
-    return counts
+            progress_callback("relationships", count)
+    if not records_seen:
+        raise RxNormImportError(
+            f"{member.filename}: no eligible concept relationships found."
+        )
+    return count
 
 
 def _stage_names(archive, member, release, database, progress_callback=None):
@@ -391,7 +486,7 @@ def _stage_names(archive, member, release, database, progress_callback=None):
         rxcuis = {fields[0] for fields in rows}
         concepts = dict(
             RxNormConcept.objects.using(database)
-            .filter(release=release, rxcui__in=rxcuis)
+            .filter(release=release, rxcui__in=rxcuis, tty__in=CANONICAL_TTYS)
             .values_list("rxcui", "id")
         )
         names = []
@@ -422,6 +517,7 @@ def _stage_names(archive, member, release, database, progress_callback=None):
                     rxaui=rxaui,
                     name=name,
                     tty=tty,
+                    suppression=fields[16],
                     normalized_name=_normalized_name(name),
                 )
             )
@@ -463,8 +559,9 @@ def _activate_release(release, import_record, counts, database):
             .first()
         )
         if pointer:
+            previous_release_id = pointer.release_id
             RxNormRelease.objects.using(database).filter(
-                pk=pointer.release_id
+                pk=previous_release_id
             ).update(status=RxNormRelease.Status.SUPERSEDED)
             pointer.release = release
             pointer.save(using=database, update_fields=["release"])
@@ -486,6 +583,28 @@ def _activate_release(release, import_record, counts, database):
             using=database,
             update_fields=["counts", "status", "completed_at"],
         )
+        _prune_superseded_release_data(database, keep_release_id=release.pk)
+
+
+def _prune_superseded_release_data(database, keep_release_id):
+    superseded_ids = list(
+        RxNormRelease.objects.using(database)
+        .filter(status=RxNormRelease.Status.SUPERSEDED)
+        .exclude(pk=keep_release_id)
+        .filter(catalog_data_retained=True)
+        .values_list("pk", flat=True)
+    )
+    if not superseded_ids:
+        return
+    RxNormSearchName.objects.using(database).filter(
+        release_id__in=superseded_ids
+    ).delete()
+    RxNormConcept.objects.using(database).filter(
+        release_id__in=superseded_ids
+    ).delete()
+    RxNormRelease.objects.using(database).filter(pk__in=superseded_ids).update(
+        relationships_complete=False, catalog_data_retained=False
+    )
 
 
 def import_archive(
@@ -509,6 +628,14 @@ def import_archive(
                     "Archive exceeds the configured uncompressed size limit."
                 )
             member = find_rxnconso_member(archive)
+            relationship_member = _find_rrf_member(archive, "RXNREL.RRF")
+            if (
+                PurePosixPath(member.filename).parent
+                != PurePosixPath(relationship_member.filename).parent
+            ):
+                raise RxNormImportError(
+                    "RxNorm RRF files must belong to the same release."
+                )
             _check_release_directory(member, metadata["source_date"])
             try:
                 if archive.testzip() is not None:
@@ -531,30 +658,47 @@ def import_archive(
             concept_counts = _stage_concepts(
                 archive, member, release, database, progress_callback
             )
-            if not any(concept_counts.values()):
+            if not RxNormConcept.objects.using(database).filter(
+                release=release, tty__in=CANONICAL_TTYS, suppression="N"
+            ).exists():
                 raise RxNormImportError(
                     "RXNCONSO.RRF contains no eligible active RxNorm concepts."
                 )
             name_counts = _stage_names(
                 archive, member, release, database, progress_callback
             )
-            canonical_name_count = sum(
-                name_counts[tty] for tty in CANONICAL_TTYS
+            canonical_names = RxNormSearchName.objects.using(database).filter(
+                release=release,
+                concept_id=OuterRef("pk"),
+                name=OuterRef("canonical_name"),
+                tty=OuterRef("tty"),
+                suppression=OuterRef("suppression"),
             )
-            if canonical_name_count != sum(concept_counts.values()):
+            if RxNormConcept.objects.using(database).filter(
+                release=release, tty__in=CANONICAL_TTYS
+            ).filter(~Exists(canonical_names)).exists():
                 raise RxNormImportError(
-                    "Staged search names do not contain exactly one canonical "
-                    "name per concept."
+                    "Staged search names do not contain a canonical name "
+                    "for every concept."
                 )
+            relationship_count = _stage_relationships(
+                archive,
+                relationship_member,
+                release,
+                database,
+                progress_callback,
+            )
             counts = {
                 "concepts_by_tty": concept_counts,
                 "names_by_tty": name_counts,
                 "concept_count": sum(concept_counts.values()),
                 "name_count": sum(name_counts.values()),
+                "relationship_count": relationship_count,
             }
             RxNormRelease.objects.using(database).filter(pk=release.pk).update(
-                status=RxNormRelease.Status.READY
+                status=RxNormRelease.Status.READY, relationships_complete=True
             )
+            release.relationships_complete = True
             _activate_release(release, import_record, counts, database)
             return release
     except (zipfile.BadZipFile, OSError):
