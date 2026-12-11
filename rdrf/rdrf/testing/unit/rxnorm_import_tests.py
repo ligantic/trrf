@@ -7,6 +7,7 @@ from io import StringIO
 from django.core import signing
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import connections, router
 from django.test import TestCase
 
 from rdrf.models.rxnorm import (
@@ -17,7 +18,11 @@ from rdrf.models.rxnorm import (
     RxNormSearchName,
 )
 from rdrf.services.rxnorm_answers import search_with_snapshots
-from rdrf.services.rxnorm_import import RxNormImportError, import_archive
+from rdrf.services.rxnorm_import import (
+    ADVISORY_LOCK_ID,
+    RxNormImportError,
+    import_archive,
+)
 from rdrf.services.rxnorm_relationships import (
     RxNormRelationshipsUnavailable,
     related_ingredients,
@@ -375,6 +380,11 @@ class RxNormImportTests(TestCase):
             mode=RxNormImport.Mode.FULL_REBUILD,
             status=RxNormImport.Status.PENDING,
         )
+        abandoned = self._import_record()
+        other_pending = RxNormImport.objects.create(
+            mode=RxNormImport.Mode.FULL_REBUILD,
+            status=RxNormImport.Status.PENDING,
+        )
 
         call_command(
             "import_rxnorm",
@@ -388,6 +398,10 @@ class RxNormImportTests(TestCase):
             "2026-11-02",
             stdout=StringIO(),
         )
+        abandoned.refresh_from_db()
+        other_pending.refresh_from_db()
+        self.assertEqual(abandoned.status, RxNormImport.Status.FAILED)
+        self.assertEqual(other_pending.status, RxNormImport.Status.PENDING)
         call_command(
             "import_rxnorm",
             "--file",
@@ -437,3 +451,56 @@ class RxNormImportTests(TestCase):
             "checksum differs",
             RxNormImport.objects.order_by("-pk").first().error_summary,
         )
+
+    def test_operator_can_reconcile_only_an_incomplete_import(self):
+        for status in (RxNormImport.Status.PENDING, RxNormImport.Status.RUNNING):
+            record = RxNormImport.objects.create(
+                mode=RxNormImport.Mode.FULL_REBUILD, status=status
+            )
+            with self.assertRaisesRegex(CommandError, "confirm-no-processes"):
+                call_command("reconcile_rxnorm_import", import_id=record.pk)
+            record.refresh_from_db()
+            self.assertEqual(record.status, status)
+
+            call_command(
+                "reconcile_rxnorm_import",
+                import_id=record.pk,
+                confirm_no_processes=True,
+                stdout=StringIO(),
+            )
+            record.refresh_from_db()
+            self.assertEqual(record.status, RxNormImport.Status.FAILED)
+            self.assertIsNotNone(record.completed_at)
+            self.assertIn("operator", record.error_summary)
+            with self.assertRaisesRegex(CommandError, "already complete"):
+                call_command(
+                    "reconcile_rxnorm_import",
+                    import_id=record.pk,
+                    confirm_no_processes=True,
+                )
+
+    def test_reconciliation_refuses_an_active_import_lock(self):
+        record = self._import_record()
+        pending = RxNormImport.objects.create(
+            mode=RxNormImport.Mode.FULL_REBUILD, status=RxNormImport.Status.PENDING
+        )
+        database = router.db_for_write(RxNormImport)
+        other_connection = connections[database].copy()
+        try:
+            with other_connection.cursor() as cursor:
+                cursor.execute("SELECT pg_try_advisory_lock(%s)", [ADVISORY_LOCK_ID])
+                self.assertTrue(cursor.fetchone()[0])
+            with self.assertRaisesRegex(CommandError, "already running"):
+                call_command(
+                    "reconcile_rxnorm_import",
+                    import_id=record.pk,
+                    confirm_no_processes=True,
+                )
+            record.refresh_from_db()
+            self.assertEqual(record.status, RxNormImport.Status.RUNNING)
+            with self.assertRaisesRegex(CommandError, "already running"):
+                call_command("import_rxnorm", import_id=pending.pk)
+            pending.refresh_from_db()
+            self.assertEqual(pending.status, RxNormImport.Status.PENDING)
+        finally:
+            other_connection.close()

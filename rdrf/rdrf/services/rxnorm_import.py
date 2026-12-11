@@ -59,6 +59,10 @@ class RxNormImportError(Exception):
     pass
 
 
+class RxNormImportBusyError(RxNormImportError):
+    pass
+
+
 def _parse_release_date(value):
     try:
         return date.fromisoformat(value)
@@ -741,12 +745,28 @@ def rxnorm_import_lock(database="default"):
         cursor.execute("SELECT pg_try_advisory_lock(%s)", [ADVISORY_LOCK_ID])
         acquired = cursor.fetchone()[0]
     if not acquired:
-        raise RxNormImportError("Another RxNorm import is already running.")
+        raise RxNormImportBusyError("Another RxNorm import is already running.")
     try:
         yield
     finally:
         with connection.cursor() as cursor:
             cursor.execute("SELECT pg_advisory_unlock(%s)", [ADVISORY_LOCK_ID])
+
+
+def reconcile_abandoned_import(import_id, database="default"):
+    if connections[database].vendor != "postgresql":
+        raise RxNormImportError("Recovery requires PostgreSQL advisory locking.")
+    with rxnorm_import_lock(database), transaction.atomic(using=database):
+        updated = RxNormImport.objects.using(database).filter(
+            pk=import_id,
+            status__in=[RxNormImport.Status.PENDING, RxNormImport.Status.RUNNING],
+        ).update(
+            status=RxNormImport.Status.FAILED,
+            completed_at=timezone.now(),
+            error_summary="Marked abandoned by an operator after checking import processes.",
+        )
+        if not updated:
+            raise RxNormImportError("Import does not exist or is already complete.")
 
 
 def select_import_mode(database="default", force_rebuild=False):

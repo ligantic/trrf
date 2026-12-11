@@ -2,6 +2,7 @@ import datetime
 import logging
 import subprocess
 import sys
+import sysconfig
 from functools import partial
 from pathlib import Path
 
@@ -16,9 +17,11 @@ from django.http import (
     HttpResponseNotAllowed,
     HttpResponseRedirect,
 )
+from django.shortcuts import get_object_or_404, render
 from django.template import Context, loader
 from django.urls import path, reverse
 from django.utils import timezone
+from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 from django.utils.translation import gettext as _
 from registration.admin import RegistrationAdmin
@@ -85,6 +88,7 @@ from rdrf.models.rxnorm import (
     RxNormRelease,
     RxNormSearchName,
 )
+from rdrf.services.rxnorm_import import RxNormImportError, reconcile_abandoned_import
 
 logger = logging.getLogger(__name__)
 
@@ -687,7 +691,8 @@ class RxNormImportAdmin(RxNormReadOnlyAdmin):
         "id",
         "release",
         "mode",
-        "status",
+        "status_with_age",
+        "error_summary",
         "received_at",
         "started_at",
         "completed_at",
@@ -695,15 +700,89 @@ class RxNormImportAdmin(RxNormReadOnlyAdmin):
     list_filter = ("status", "mode")
     list_select_related = ("release",)
 
+    def get_list_display(self, request):
+        fields = super().get_list_display(request)
+        if request.user.is_superuser:
+            return (*fields, "recovery_link")
+        return fields
+
+    @admin.display(description="Recovery")
+    def recovery_link(self, obj):
+        if obj.status not in (
+            RxNormImport.Status.PENDING,
+            RxNormImport.Status.RUNNING,
+        ):
+            return "-"
+        return format_html(
+            '<a href="{}">{}</a>',
+            reverse("admin:rdrf_rxnormimport_reconcile", args=[obj.pk]),
+            _("Mark abandoned"),
+        )
+
+    @admin.display(description="Status", ordering="status")
+    def status_with_age(self, obj):
+        started = obj.started_at or obj.received_at
+        if (
+            obj.status in (RxNormImport.Status.PENDING, RxNormImport.Status.RUNNING)
+            and started
+            and started < timezone.now() - datetime.timedelta(hours=1)
+        ):
+            return f"{obj.get_status_display()} (check process; may still be active)"
+        return obj.get_status_display()
+
     def get_urls(self):
         custom_urls = [
             path(
                 "run-import/",
                 self.admin_site.admin_view(self.run_import),
                 name="rdrf_rxnormimport_run",
-            )
+            ),
+            path(
+                "<int:import_id>/reconcile/",
+                self.admin_site.admin_view(self.reconcile_import),
+                name="rdrf_rxnormimport_reconcile",
+            ),
         ]
         return custom_urls + super().get_urls()
+
+    def reconcile_import(self, request, import_id):
+        if not request.user.is_superuser:
+            raise PermissionDenied
+        if request.method not in ("GET", "POST"):
+            return HttpResponseNotAllowed(["GET", "POST"])
+
+        database = router.db_for_write(RxNormImport)
+        record = get_object_or_404(
+            RxNormImport.objects.using(database), pk=import_id
+        )
+        error = None
+        if request.method == "POST":
+            if request.POST.get("confirm_no_processes") != "yes":
+                error = _("You must confirm that no import is active or starting.")
+            else:
+                try:
+                    reconcile_abandoned_import(record.pk, database)
+                except RxNormImportError as exc:
+                    error = str(exc)
+                else:
+                    self.log_change(
+                        request,
+                        record,
+                        "Marked abandoned after checking import processes.",
+                    )
+                    messages.success(request, _("RxNorm import marked as failed."))
+                    return HttpResponseRedirect(
+                        reverse("admin:rdrf_rxnormimport_changelist")
+                    )
+
+        context = {
+            **self.admin_site.each_context(request),
+            "title": _("Mark RxNorm import abandoned"),
+            "opts": self.model._meta,
+            "record": record,
+            "error": error,
+        }
+        return render(request, "admin/rdrf/rxnormimport/reconcile.html", context)
 
     def run_import(self, request):
         if request.method != "POST":
@@ -737,12 +816,18 @@ class RxNormImportAdmin(RxNormReadOnlyAdmin):
 
     def _launch_rxnorm_import(self, import_id, database):
         manage_py = Path(settings.WEBAPP_ROOT) / "manage.py"
+        python = Path(sysconfig.get_path("scripts")) / "python3"
         try:
             if not manage_py.is_file():
                 raise FileNotFoundError("Django manage.py was not found.")
+            logger.info(
+                "Starting RxNorm import %s with %s (web sys.executable: %s).",
+                import_id, python, sys.executable,
+            )
             subprocess.Popen(
                 [
-                    sys.executable,
+                    str(python),
+                    "-u",
                     str(manage_py),
                     "import_rxnorm",
                     "--import-id",
@@ -750,8 +835,6 @@ class RxNormImportAdmin(RxNormReadOnlyAdmin):
                 ],
                 cwd=settings.WEBAPP_ROOT,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
                 close_fds=True,
                 start_new_session=True,
             )

@@ -59,6 +59,50 @@ obsolete names: run `python3 rdrf/manage.py import_rxnorm --full-rebuild` from
 the RDRF root. A rebuild activates the new snapshot and prunes the superseded
 catalogue; obtain approval before running it against a shared database.
 
+#### RxNorm import recovery
+
+The admin import runs as a best-effort subprocess in the web container, not a
+durable queue. Container termination or a Python/Django startup error can leave
+an import pending or running. Its output and errors go to the container logs;
+the admin history flags records older than one hour for checking, not as proof
+that they have stopped. Large imports can legitimately take longer.
+
+Before recovery, prevent new admin imports and check the container logs and
+processes on **every** replica, including for processes still starting. Do not
+reconcile a record merely because it is old. On PostgreSQL the import uses an
+advisory lock; recovery refuses to proceed while that lock is held,
+but the lock alone cannot detect a process that has not acquired it yet.
+Keep new launches paused until recovery is complete.
+An attempt that encounters the lock remains pending so it cannot accidentally
+fail a record being claimed by another process; check the logs before recovery.
+
+In the RxNorm imports admin history, a superuser can select **Mark abandoned**
+on a pending or running record, review the warning and confirm the checks.
+This marks that record failed; it does not stop or restart a process. After
+recovery, use **Download and import current RxNorm release** to start a new
+attempt. The confirmation does not pause other users' imports: keep launches
+paused operationally until recovery is complete.
+
+As an operator alternative, from the RDRF root, under the same settings,
+database and environment as the web application, a verified pending record
+may be resumed with:
+
+```sh
+python3 rdrf/manage.py import_rxnorm --import-id ID
+```
+
+Alternatively, after confirming no import process is active or starting, mark
+an abandoned pending or running record failed and launch a fresh import:
+
+```sh
+python3 rdrf/manage.py reconcile_rxnorm_import --import-id ID --confirm-no-processes
+python3 rdrf/manage.py import_rxnorm
+```
+
+The import command also marks previous running records failed after acquiring
+the PostgreSQL advisory lock. Check the history and logs after either recovery;
+these commands change the shared catalogue and import history.
+
 ### Report previews
 
 The reports list includes a **Preview** button alongside CSV and JSON downloads.

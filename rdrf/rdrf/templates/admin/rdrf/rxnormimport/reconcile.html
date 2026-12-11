@@ -1,0 +1,20 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block content %}
+  <h1>{% blocktrans with id=record.pk %}Mark RxNorm import {{ id }} abandoned{% endblocktrans %}</h1>
+  <p>{% trans "This marks the import as failed; it does not stop or restart a process." %}</p>
+  <p>{% trans "Prevent new imports and check logs and processes on every replica, including processes still starting. An old record does not prove that an import has stopped. The database lock cannot detect a process that has not acquired it yet." %}</p>
+  {% if error %}<p class="errornote" role="alert">{{ error }}</p>{% endif %}
+  <form method="post">
+    {% csrf_token %}
+    <p>
+      <label>
+        <input type="checkbox" name="confirm_no_processes" value="yes" required>
+        {% trans "I have checked every replica and confirmed that no import is active or starting, and new imports are paused." %}
+      </label>
+    </p>
+    <input type="submit" value="{% trans 'Mark as failed' %}">
+    <a href="{% url 'admin:rdrf_rxnormimport_changelist' %}">{% trans "Cancel" %}</a>
+  </form>
+{% endblock %}

@@ -4,11 +4,12 @@ import tempfile
 from datetime import date
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db import router, transaction
+from django.db import connections, router, transaction
 from django.utils import timezone
 
 from rdrf.models.rxnorm import RxNormActiveRelease, RxNormImport, RxNormRelease
 from rdrf.services.rxnorm_import import (
+    RxNormImportBusyError,
     RxNormImportError,
     discover_current_release,
     download_release,
@@ -195,6 +196,11 @@ class Command(BaseCommand):
                             import_record,
                             database,
                         )
+        except RxNormImportBusyError as exc:
+            logger.warning(
+                "RxNorm import %s could not start: %s", options["import_id"], exc
+            )
+            raise CommandError(str(exc)) from exc
         except RxNormImportError as exc:
             if import_record:
                 self._fail(import_record, database, str(exc))
@@ -262,6 +268,8 @@ class Command(BaseCommand):
         return import_record
 
     def _mark_abandoned_imports(self, database, current_import_id):
+        if connections[database].vendor != "postgresql":
+            return
         RxNormImport.objects.using(database).filter(
             status=RxNormImport.Status.RUNNING
         ).exclude(pk=current_import_id).update(
