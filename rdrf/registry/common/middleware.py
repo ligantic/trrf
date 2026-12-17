@@ -14,6 +14,7 @@ class SignupAccessGateMiddleware(MiddlewareMixin):
     allowed_views = {
         "signup_resume_request",
         "signup_resume_link",
+        "signup_account_setup",
         "signup_continue",
         "logout",
         "two_factor:login",

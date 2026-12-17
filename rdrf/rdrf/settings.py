@@ -707,6 +707,7 @@ STRONGHOLD_DEFAULTS = False
 STRONGHOLD_PUBLIC_URLS = (
     r"/account/login",
     r"^/signup/resume/",
+    r"^/signup/setup/",
     r"^/signup/continue/",
     r"/(?P<registry_code>\w+)/register",
     r"/(?P<registry_code>\w+)/embed",

@@ -97,6 +97,7 @@ class SignupWorkflow(models.Model):
         related_name="initiated_signups",
         on_delete=models.SET_NULL,
     )
+    restrict_initiator_access = models.BooleanField(default=True)
     patient_user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         blank=True,

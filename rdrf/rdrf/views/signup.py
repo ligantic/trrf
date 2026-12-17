@@ -4,14 +4,17 @@ import smtplib
 from csp.decorators import csp_update
 from django import forms
 from django.conf import settings
-from django.core.exceptions import PermissionDenied
-from django.db import transaction
+from django.contrib.auth import get_user_model
+from django.contrib.auth.forms import SetPasswordForm
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import IntegrityError, transaction
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.module_loading import import_string
 from django.utils.translation import gettext_lazy as _
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_protect
+from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_http_methods
 
 from rdrf.helpers.registry_features import RegistryFeatures
@@ -20,6 +23,7 @@ from rdrf.models.workflow_models import SignupWorkflow
 from rdrf.services.signup import (
     can_access_draft,
     consume_resume_token,
+    create_verified_signup_account,
     hash_secret,
     request_resume,
 )
@@ -118,13 +122,60 @@ def resume_link(request, signup_id):
                     )
                 )
         if valid:
-            response = redirect("signup_continue", signup_id=signup.pk)
+            signup.refresh_from_db()
+            destination = (
+                "signup_continue"
+                if signup.initiating_user_id
+                else "signup_account_setup"
+            )
+            response = redirect(destination, signup_id=signup.pk)
         else:
             response = render(
                 request, "signup/resume_link.html", {"invalid": True}
             )
     response["Referrer-Policy"] = "no-referrer"
     return response
+
+
+@sensitive_post_parameters("new_password1", "new_password2")
+@never_cache
+@csrf_protect
+@require_http_methods(["GET", "POST"])
+def account_setup(request, signup_id):
+    signup = get_object_or_404(
+        SignupWorkflow.objects.select_related("registry"), pk=signup_id
+    )
+    if (
+        request.user.is_authenticated
+        or signup.initiating_user_id is not None
+        or signup.email_state != SignupWorkflow.EMAIL_VERIFIED
+        or not can_access_draft(
+            signup, request.session.session_key, request.user
+        )
+    ):
+        raise PermissionDenied
+    candidate = get_user_model()(
+        username=signup.contact_email, email=signup.contact_email
+    )
+    form = SetPasswordForm(candidate, request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        try:
+            create_verified_signup_account(
+                signup,
+                request.session.session_key,
+                request.user,
+                form.cleaned_data["new_password1"],
+            )
+        except IntegrityError:
+            logger.warning(
+                "Signup account creation conflicted with an existing account"
+            )
+            return render(request, "signup/account_setup_unavailable.html")
+        except (PermissionDenied, ValidationError):
+            return render(request, "signup/account_setup_unavailable.html")
+        request.session.cycle_key()
+        return redirect("two_factor:login")
+    return render(request, "signup/account_setup.html", {"form": form})
 
 
 @never_cache

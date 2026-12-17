@@ -6,9 +6,11 @@
 <main>
   <h1>{% translate "Continue registration" %}</h1>
   {% if invalid %}
-    <p>{% translate "This link could not be used. It may have expired, or you may need to sign in before trying again." %}</p>
+    <p>{% translate "This link could not be used. It may have expired, or you may need to sign in and open the email link again. Contact support if you need help." %}</p>
   {% else %}
-    <p>{% translate "Select continue to use your link. If you already have an account, sign in first." %}</p>
+    <p>{% translate "Select continue to use your link. If you already have an account, sign in first, then open the link from your email again." %}</p>
+    <p>{% translate "If you are signed in, continuing links this registration to your account." %}</p>
+    <p><a href="{% url 'two_factor:login' %}" target="_blank" rel="noopener noreferrer">{% translate "Sign in" %}</a></p>
     <form method="post" id="resume-form">
       {% csrf_token %}
       <input type="hidden" name="token" id="resume-token">

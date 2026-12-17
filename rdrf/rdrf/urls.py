@@ -69,7 +69,7 @@ from rdrf.views.registration_rdrf import (
     RdrfRegistrationView,
 )
 from rdrf.views.session_refresh_view import session_refresh
-from rdrf.views.signup import continue_signup, resume_link, resume_request
+from rdrf.views.signup import account_setup, continue_signup, resume_link, resume_request
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +135,7 @@ two_factor_auth_urls = [
 
 patterns += [
     path("signup/resume/link/<uuid:signup_id>/", resume_link, name="signup_resume_link"),
+    path("signup/setup/<uuid:signup_id>/", account_setup, name="signup_account_setup"),
     path("signup/resume/<str:registry_code>/<str:role>/", resume_request, name="signup_resume_request"),
     path("signup/continue/<uuid:signup_id>/", continue_signup, name="signup_continue"),
     re_path(r"^silk/", include("silk.urls", namespace="silk"))

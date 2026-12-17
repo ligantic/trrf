@@ -6,14 +6,17 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.mail import send_mail
 from django.core.validators import validate_email
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import F, Q
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
+from django.views.decorators.debug import sensitive_variables
+from registry.patients.models import Patient
 
 from rdrf.helpers.registry_features import RegistryFeatures
 from rdrf.helpers.utils import make_full_url
@@ -104,6 +107,12 @@ def _resume_token_hash(signup, secret):
     ).hexdigest()
 
 
+def _lock_user_identities():
+    table = connection.ops.quote_name(get_user_model()._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+
+
 def can_access_draft(signup, session_key, user=None):
     if not is_resume_eligible(signup):
         return False
@@ -150,6 +159,8 @@ def create_signup(
         SignupWorkflow.ROLE_CARER,
     ):
         raise ValidationError("Invalid initiating role.")
+    if initiating_user is not None:
+        raise ValidationError("Accounts must be linked through verification.")
 
     contact_email = normalize_email(contact_email)
     contact_surname = normalize_surname(contact_surname)
@@ -370,22 +381,6 @@ def consume_resume_token(signup, secret, original_session_key=None, user=None):
     )
     if not is_resume_eligible(signup):
         return False
-    if signup.initiating_user_id:
-        if not (
-            user is not None
-            and user.is_authenticated
-            and signup.initiating_user_id == user.pk
-        ):
-            return False
-    else:
-        if user is not None and user.is_authenticated:
-            return False
-        if (
-            get_user_model()
-            .objects.filter(email__iexact=signup.contact_email)
-            .exists()
-        ):
-            return False
     token_hash = _resume_token_hash(signup, secret)
     token = (
         SignupResumeToken.objects.select_for_update()
@@ -396,13 +391,50 @@ def consume_resume_token(signup, secret, original_session_key=None, user=None):
     if token is None or token.signup_id != signup.pk or not token.is_usable():
         return False
 
+    authenticated = user is not None and user.is_authenticated
+    _lock_user_identities()
+    if user is not None and authenticated:
+        user.refresh_from_db()
+    newly_linked = False
+    if signup.initiating_user_id:
+        if (
+            user is None
+            or not authenticated
+            or signup.initiating_user_id != user.pk
+        ):
+            return False
+        if (
+            normalize_email(user.email) != signup.contact_email
+            or not user.is_active
+            or user.is_locked
+            or (
+                user.require_2_fact_auth
+                and not getattr(user, "is_verified", lambda: False)()
+            )
+        ):
+            return False
+    elif user is not None and authenticated:
+        if not _eligible_existing_user(signup, user):
+            return False
+        signup.initiating_user = user
+        signup.restrict_initiator_access = False
+        newly_linked = True
+    elif _matching_email_users(signup.contact_email).exists():
+        return False
+
     token.used_at = timezone.now()
     token.save(update_fields=["used_at"])
     signup.original_session_key_hash = hash_secret(original_session_key)
     was_verified = signup.email_state == SignupWorkflow.EMAIL_VERIFIED
     signup.email_state = SignupWorkflow.EMAIL_VERIFIED
     signup.save(
-        update_fields=["original_session_key_hash", "email_state", "updated_at"]
+        update_fields=[
+            "original_session_key_hash",
+            "email_state",
+            "initiating_user",
+            "restrict_initiator_access",
+            "updated_at",
+        ]
     )
     SignupAuditEvent.objects.create(
         signup=signup,
@@ -417,7 +449,99 @@ def consume_resume_token(signup, secret, original_session_key=None, user=None):
             from_state=SignupWorkflow.EMAIL_UNVERIFIED,
             to_state=SignupWorkflow.EMAIL_VERIFIED,
         )
+    if newly_linked:
+        SignupAuditEvent.objects.create(
+            signup=signup, actor=user, action="existing_account_linked"
+        )
     return True
+
+
+def _matching_email_users(email):
+    User = get_user_model()
+    ids = [
+        pk
+        for pk, value in User.objects.values_list("pk", "email").iterator()
+        if normalize_email(value) == email
+    ]
+    return User.objects.filter(pk__in=ids)
+
+
+def _username_is_taken(username):
+    User = get_user_model()
+    return any(
+        normalize_email(value) == username
+        for value in User.objects.values_list("username", flat=True).iterator()
+    )
+
+
+def _eligible_existing_user(signup, user):
+    matching = _matching_email_users(signup.contact_email)
+    if (
+        not user.is_active
+        or user.is_locked
+        or user.is_staff
+        or user.is_superuser
+        or (
+            user.require_2_fact_auth
+            and not getattr(user, "is_verified", lambda: False)()
+        )
+        or not user.has_usable_password()
+        or normalize_email(user.email) != signup.contact_email
+        or matching.count() != 1
+        or not matching.filter(pk=user.pk).exists()
+        or Patient.objects.inactive().filter(user=user).exists()
+    ):
+        return False
+    registries = user.registry.all()
+    return (
+        registries.count() == 1
+        and registries.filter(pk=signup.registry_id).exists()
+    )
+
+
+@transaction.atomic
+@sensitive_variables("password")
+def create_verified_signup_account(signup, session_key, user, password):
+    locked = (
+        SignupWorkflow.objects.select_for_update()
+        .select_related("registry")
+        .get(pk=signup.pk)
+    )
+    if (
+        (user is not None and user.is_authenticated)
+        or locked.initiating_user_id is not None
+        or locked.email_state != SignupWorkflow.EMAIL_VERIFIED
+        or not can_access_draft(locked, session_key, user)
+    ):
+        raise PermissionDenied("Account setup is not available.")
+    User = get_user_model()
+    account = User(
+        username=locked.contact_email,
+        email=locked.contact_email,
+        is_active=True,
+    )
+    User._meta.get_field("username").clean(account.username, account)
+    validate_password(password, account)
+    account.set_password(password)
+    _lock_user_identities()
+    if _matching_email_users(
+        locked.contact_email
+    ).exists() or _username_is_taken(locked.contact_email):
+        raise PermissionDenied("Account setup is not available.")
+    account.save(force_insert=True)
+    locked.initiating_user = account
+    locked.original_session_key_hash = ""
+    locked.save(
+        update_fields=[
+            "initiating_user",
+            "original_session_key_hash",
+            "updated_at",
+        ]
+    )
+    SignupAuditEvent.objects.create(
+        signup=locked, actor=account, action="account_created"
+    )
+    return account
 
 
 @transaction.atomic
@@ -434,6 +558,8 @@ def change_signup_contact_email(signup, email, session_key=None, actor=None):
     email = normalize_email(email)
     validate_email(email)
     if email != locked.contact_email:
+        if locked.initiating_user_id:
+            raise ValidationError("Contact changes require support.")
         locked.resume_tokens.filter(
             used_at__isnull=True, revoked_at__isnull=True
         ).update(revoked_at=timezone.now())
@@ -452,7 +578,7 @@ def unfinished_signup_for_user(user):
     if not user or not user.is_authenticated:
         return SignupWorkflow.objects.none()
     return SignupWorkflow.objects.filter(
-        Q(initiating_user=user)
+        Q(initiating_user=user, restrict_initiator_access=True)
         | Q(
             patient_user=user,
             signup_state=SignupWorkflow.SIGNUP_SUBMITTED,

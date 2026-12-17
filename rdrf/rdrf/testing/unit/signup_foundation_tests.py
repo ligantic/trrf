@@ -1,4 +1,5 @@
 from datetime import timedelta
+from threading import Event, Thread
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -7,7 +8,8 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.test import Client, TestCase, override_settings
+from django.db import close_old_connections, transaction
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
@@ -15,14 +17,17 @@ from rest_framework.authtoken.models import Token
 from rdrf.helpers.registry_features import RegistryFeatures
 from rdrf.models.definition.models import Registry
 from rdrf.models.workflow_models import SignupWorkflow
+from rdrf.services import signup as signup_service
 from rdrf.services.signup import (
     can_access_draft,
     change_signup_contact_email,
     consume_resume_token,
     create_signup,
+    create_verified_signup_account,
     find_resume_signup,
     issue_resume_token,
     set_email_verified,
+    signup_requiring_onboarding,
     transition_signup,
     update_signup_payload,
 )
@@ -318,7 +323,7 @@ class SignupAccessTests(TestCase):
         response = self.client.post(parsed.path, {"token": parsed.fragment})
         self.assertRedirects(
             response,
-            reverse("signup_continue", args=[self.signup.pk]),
+            reverse("signup_account_setup", args=[self.signup.pk]),
             fetch_redirect_response=False,
         )
         self.signup.refresh_from_db()
@@ -507,3 +512,349 @@ class SignupAccessTests(TestCase):
             is_active=True,
         )
         self.assertFalse(can_access_draft(self.signup, "owner", user))
+
+    def test_password_setup_requires_verified_session_and_revokes_it(self):
+        setup = reverse("signup_account_setup", args=[self.signup.pk])
+        link = reverse("signup_resume_link", args=[self.signup.pk])
+        password = "Purple!Door52"
+        data = {"new_password1": password, "new_password2": password}
+        self.assertEqual(self.client.post(setup, data).status_code, 403)
+        secret = issue_resume_token(self.signup)
+        self.client.post(link, {"token": secret})
+        self.assertEqual(Client().post(setup, data).status_code, 403)
+        self.assertEqual(
+            self.client.post(
+                setup, {"new_password1": "a", "new_password2": "a"}
+            ).status_code,
+            200,
+        )
+        self.assertFalse(
+            get_user_model()
+            .objects.filter(email=self.signup.contact_email)
+            .exists()
+        )
+        response = self.client.post(setup, data)
+        self.assertRedirects(
+            response, reverse("two_factor:login"), fetch_redirect_response=False
+        )
+        self.signup.refresh_from_db()
+        user = self.signup.initiating_user
+        self.assertEqual(user.username, self.signup.contact_email)
+        self.assertTrue(user.check_password(password))
+        self.assertFalse(self.signup.original_session_key_hash)
+        self.assertEqual(self.client.post(setup, data).status_code, 403)
+        self.assertTrue(
+            self.client.login(username=user.username, password=password)
+        )
+        self.assertRedirects(
+            self.client.get(reverse("patientslisting")),
+            reverse("signup_continue", args=[self.signup.pk]),
+            fetch_redirect_response=False,
+        )
+
+    def test_existing_link_requires_authentication_and_specific_token(self):
+        user = get_user_model().objects.create_user(
+            username="existing",
+            email="PERSON@example.com",
+            password="Existing!Pass52",
+            is_active=True,
+        )
+        user.registry.add(self.registry)
+        old_password = user.password
+        secret = issue_resume_token(self.signup)
+        link = reverse("signup_resume_link", args=[self.signup.pk])
+        response = self.client.post(link, {"token": secret})
+        self.assertContains(response, "could not be used")
+        self.signup.refresh_from_db()
+        self.assertIsNone(self.signup.initiating_user_id)
+        self.client.force_login(user)
+        self.client.post(link, {"token": "incorrect"})
+        self.signup.refresh_from_db()
+        self.assertIsNone(self.signup.initiating_user_id)
+        response = self.client.post(link, {"token": secret})
+        self.assertRedirects(
+            response,
+            reverse("signup_continue", args=[self.signup.pk]),
+            fetch_redirect_response=False,
+        )
+        self.signup.refresh_from_db()
+        user.refresh_from_db()
+        self.assertEqual(self.signup.initiating_user, user)
+        self.assertFalse(self.signup.restrict_initiator_access)
+        self.assertEqual(user.password, old_password)
+        self.assertIsNone(signup_requiring_onboarding(user))
+        self.assertFalse(can_access_draft(self.signup, "owner"))
+        api_token = Token.objects.create(user=user)
+        api_client = Client(HTTP_AUTHORIZATION=f"Token {api_token.key}")
+        self.assertEqual(
+            api_client.get("/api/v1/countries/AU/states/").status_code, 200
+        )
+        self.assertEqual(
+            self.client.get(
+                reverse("signup_account_setup", args=[self.signup.pk])
+            ).status_code,
+            403,
+        )
+        self.assertContains(
+            self.client.post(link, {"token": secret}), "could not be used"
+        )
+
+    def test_other_account_or_another_draft_token_cannot_link(self):
+        user = get_user_model().objects.create_user(
+            username="other",
+            email="other@example.com",
+            password="Existing!Pass52",
+            is_active=True,
+        )
+        user.registry.add(self.registry)
+        secret = issue_resume_token(self.signup)
+        self.client.force_login(user)
+        link = reverse("signup_resume_link", args=[self.signup.pk])
+        self.assertContains(
+            self.client.post(link, {"token": secret}), "could not be used"
+        )
+        self.signup.refresh_from_db()
+        self.assertIsNone(self.signup.initiating_user_id)
+
+        user.email = self.signup.contact_email
+        user.save(update_fields=["email"])
+        another = create_signup(
+            self.registry,
+            "patient",
+            self.signup.contact_email,
+            "Person",
+            "registry.signup.v1",
+        )
+        self.assertContains(
+            self.client.post(link, {"token": issue_resume_token(another)}),
+            "could not be used",
+        )
+        self.signup.refresh_from_db()
+        self.assertIsNone(self.signup.initiating_user_id)
+
+    def test_existing_link_rejects_exceptional_and_duplicate_accounts(self):
+        user = get_user_model().objects.create_user(
+            username="existing",
+            email=self.signup.contact_email,
+            password="Existing!Pass52",
+            is_active=True,
+        )
+        user.registry.add(self.registry)
+        secret = issue_resume_token(self.signup)
+        for field in ("is_locked", "is_staff"):
+            setattr(user, field, True)
+            user.save(update_fields=[field])
+            self.assertFalse(
+                consume_resume_token(self.signup, secret, "owner", user)
+            )
+            setattr(user, field, False)
+            user.save(update_fields=[field])
+        user.is_active = False
+        user.save(update_fields=["is_active"])
+        self.assertFalse(
+            consume_resume_token(self.signup, secret, "owner", user)
+        )
+        user.is_active = True
+        user.require_2_fact_auth = True
+        user.save(update_fields=["is_active", "require_2_fact_auth"])
+        self.assertFalse(
+            consume_resume_token(self.signup, secret, "owner", user)
+        )
+        user.require_2_fact_auth = False
+        user.save(update_fields=["require_2_fact_auth"])
+        with patch("rdrf.services.signup.Patient.objects.inactive") as inactive:
+            inactive.return_value.filter.return_value.exists.return_value = True
+            self.assertFalse(
+                consume_resume_token(self.signup, secret, "owner", user)
+            )
+        other_registry = Registry.objects.create(code="other")
+        user.registry.add(other_registry)
+        self.assertFalse(
+            consume_resume_token(self.signup, secret, "owner", user)
+        )
+        user.registry.remove(other_registry)
+        get_user_model().objects.create_user(
+            username="duplicate",
+            email="PERSON@EXAMPLE.COM",
+            password="Different!52",
+            is_active=True,
+        )
+        self.assertFalse(
+            consume_resume_token(self.signup, secret, "owner", user)
+        )
+        self.signup.refresh_from_db()
+        self.assertIsNone(self.signup.initiating_user_id)
+
+    def test_collision_after_verification_cannot_create_or_replace_account(
+        self,
+    ):
+        link = reverse("signup_resume_link", args=[self.signup.pk])
+        self.client.post(link, {"token": issue_resume_token(self.signup)})
+        existing = get_user_model().objects.create_user(
+            username="person@example.com",
+            email="different@example.com",
+            password="Existing!Pass52",
+            is_active=True,
+        )
+        password_hash = existing.password
+        response = self.client.post(
+            reverse("signup_account_setup", args=[self.signup.pk]),
+            {
+                "new_password1": "Purple!Door52",
+                "new_password2": "Purple!Door52",
+            },
+        )
+        self.assertContains(response, "could not complete")
+        self.signup.refresh_from_db()
+        existing.refresh_from_db()
+        self.assertIsNone(self.signup.initiating_user_id)
+        self.assertEqual(existing.password, password_hash)
+
+    def test_changing_verified_contact_requires_a_new_verification(self):
+        link = reverse("signup_resume_link", args=[self.signup.pk])
+        self.client.post(link, {"token": issue_resume_token(self.signup)})
+        change_signup_contact_email(
+            self.signup,
+            "new@example.com",
+            session_key=self.client.session.session_key,
+        )
+        response = self.client.post(
+            reverse("signup_account_setup", args=[self.signup.pk]),
+            {
+                "new_password1": "Purple!Door52",
+                "new_password2": "Purple!Door52",
+            },
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(get_user_model().objects.exists())
+
+    def test_unicode_normalized_duplicate_cannot_be_linked(self):
+        user = get_user_model().objects.create_user(
+            username="existing",
+            email="PERSON@example.com",
+            password="Existing!Pass52",
+            is_active=True,
+        )
+        user.registry.add(self.registry)
+        get_user_model().objects.create_user(
+            username="duplicate",
+            email="\uff50\uff45\uff52\uff53\uff4f\uff4e@example.com",
+            password="Different!52",
+            is_active=True,
+        )
+        secret = issue_resume_token(self.signup)
+        self.assertFalse(
+            consume_resume_token(self.signup, secret, "owner", user)
+        )
+        self.signup.refresh_from_db()
+        self.assertIsNone(self.signup.initiating_user_id)
+
+    @override_settings(CSRF_FAILURE_VIEW="django.views.csrf.csrf_failure")
+    def test_password_setup_requires_csrf_after_verification(self):
+        client = Client(enforce_csrf_checks=True)
+        link = reverse("signup_resume_link", args=[self.signup.pk])
+        client.get(link)
+        client.post(
+            link,
+            {
+                "token": issue_resume_token(self.signup),
+                "csrfmiddlewaretoken": client.cookies[
+                    settings.CSRF_COOKIE_NAME
+                ].value,
+            },
+        )
+        setup = reverse("signup_account_setup", args=[self.signup.pk])
+        self.assertEqual(
+            client.post(
+                setup,
+                {
+                    "new_password1": "Purple!Door52",
+                    "new_password2": "Purple!Door52",
+                },
+            ).status_code,
+            403,
+        )
+        self.assertFalse(
+            get_user_model()
+            .objects.filter(email=self.signup.contact_email)
+            .exists()
+        )
+
+
+@override_settings(SIGNUP_ACCESS_GATE_ENABLED=True)
+class SignupIdentityRaceTests(TransactionTestCase):
+    def test_account_creation_waits_for_concurrent_user_write(self):
+        registry = Registry.objects.create(code="race")
+        registry.add_feature(RegistryFeatures.SIGNUP)
+        registry.save()
+        signup = create_signup(
+            registry, "patient", "person@example.com", "Person", "test.v1"
+        )
+        self.assertTrue(
+            consume_resume_token(signup, issue_resume_token(signup), "owner")
+        )
+        inserted = Event()
+        release = Event()
+        locking = Event()
+        completed = Event()
+        results = []
+        original_lock = signup_service._lock_user_identities
+
+        def lock():
+            locking.set()
+            original_lock()
+
+        def write_user():
+            try:
+                with transaction.atomic():
+                    get_user_model().objects.create_user(
+                        username="other",
+                        email="PERSON@example.com",
+                        password="Existing!Pass52",
+                        is_active=True,
+                    )
+                    inserted.set()
+                    if not release.wait(10):
+                        raise TimeoutError("Concurrent writer was not released")
+            except Exception as exc:
+                results.append(exc)
+            finally:
+                close_old_connections()
+
+        def create_account():
+            try:
+                create_verified_signup_account(
+                    signup, "owner", None, "Purple!Door52"
+                )
+                results.append("unexpected account creation")
+            except PermissionDenied:
+                results.append("blocked")
+            except Exception as exc:
+                results.append(exc)
+            finally:
+                close_old_connections()
+                completed.set()
+
+        writer = Thread(target=write_user)
+        creator = Thread(target=create_account)
+        writer.start()
+        try:
+            self.assertTrue(inserted.wait(10))
+            with patch(
+                "rdrf.services.signup._lock_user_identities", side_effect=lock
+            ):
+                creator.start()
+                self.assertTrue(locking.wait(10))
+                self.assertFalse(completed.wait(0.2))
+                release.set()
+                creator.join(10)
+        finally:
+            release.set()
+            writer.join(10)
+            if creator.ident:
+                creator.join(10)
+        self.assertFalse(writer.is_alive())
+        self.assertFalse(creator.is_alive())
+        self.assertEqual(results, ["blocked"])
+        signup.refresh_from_db()
+        self.assertIsNone(signup.initiating_user_id)
