@@ -1,5 +1,6 @@
 class RegistryFeatures:
     STAGES = "stages"
+    SIGNUP = "signup"
     FAMILY_LINKAGE = "family_linkage"
     CONSENT_CHECKS = "consent_checks"
     CONTEXTS = "contexts"
