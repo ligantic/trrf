@@ -193,14 +193,20 @@ def validate_recaptcha(response_value):
         "secret": settings.RECAPTCHA_SECRET_KEY,
         "response": response_value,
     }
-    response = requests.post(
-        "https://www.recaptcha.net/recaptcha/api/siteverify", data=payload
-    )
     try:
+        response = requests.post(
+            "https://www.recaptcha.net/recaptcha/api/siteverify",
+            data=payload,
+            timeout=10,
+        )
         response.raise_for_status()
         data = response.json()
-    except requests.exceptions.RequestException:
+    except (requests.exceptions.RequestException, ValueError):
         logger.exception("Re-captcha validation failed")
+        return {"success": False}
+
+    if not isinstance(data, dict) or not isinstance(data.get("success"), bool):
+        logger.error("Re-captcha returned an invalid response")
         return {"success": False}
 
     if not data.get("success", False):

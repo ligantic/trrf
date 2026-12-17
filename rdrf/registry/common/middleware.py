@@ -2,12 +2,53 @@ import logging
 
 from aws_xray_sdk import global_sdk_config
 from aws_xray_sdk.core import xray_recorder
-from django.http import HttpResponseRedirect
+from django.http import HttpResponseForbidden, HttpResponseRedirect
 from django.urls import resolve, reverse
 from django.utils.cache import add_never_cache_headers
 from django.utils.deprecation import MiddlewareMixin
 
 logger = logging.getLogger(__name__)
+
+
+class SignupAccessGateMiddleware(MiddlewareMixin):
+    allowed_views = {
+        "signup_resume_request",
+        "signup_resume_link",
+        "signup_continue",
+        "logout",
+        "two_factor:login",
+        "two_factor:setup",
+        "two_factor:qr",
+        "two_factor:setup_complete",
+        "password_change",
+        "password_change_done",
+        "password_reset",
+        "password_reset_done",
+        "password_reset_confirm",
+        "password_reset_complete",
+        "registration_activate",
+        "registration_activate_account",
+        "registration_activation_complete",
+        "registration_activate_complete",
+        "favicon",
+        "javascript-catalog",
+        "django_conf_urls:set_language",
+    }
+
+    def process_view(self, request, view_func, view_args, view_kwargs):
+        if request.resolver_match.view_name in self.allowed_views:
+            return None
+        user = getattr(request, "user", None)
+        if user is None or not user.is_authenticated:
+            return None
+        from rdrf.services.signup import signup_requiring_onboarding
+
+        signup = signup_requiring_onboarding(user)
+        if signup is None:
+            return None
+        if request.method not in ("GET", "HEAD") or request.path.startswith("/api/"):
+            return HttpResponseForbidden("Complete registration before continuing.")
+        return HttpResponseRedirect(reverse("signup_continue", args=[signup.pk]))
 
 
 class XrayMetadataMiddleware(MiddlewareMixin):

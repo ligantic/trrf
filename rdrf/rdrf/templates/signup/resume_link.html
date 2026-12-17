@@ -1,0 +1,22 @@
+<!doctype html>
+{% load i18n static %}
+<html lang="{{ LANGUAGE_CODE|default:'en' }}">
+<head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>{% translate "Continue registration" %}</title></head>
+<body>
+<main>
+  <h1>{% translate "Continue registration" %}</h1>
+  {% if invalid %}
+    <p>{% translate "This link could not be used. It may have expired, or you may need to sign in before trying again." %}</p>
+  {% else %}
+    <p>{% translate "Select continue to use your link. If you already have an account, sign in first." %}</p>
+    <form method="post" id="resume-form">
+      {% csrf_token %}
+      <input type="hidden" name="token" id="resume-token">
+      <button type="submit">{% translate "Continue" %}</button>
+    </form>
+    <noscript>{% translate "JavaScript is required to use this link." %}</noscript>
+    <script src="{% static 'js/signup_resume.js' %}"></script>
+  {% endif %}
+</main>
+</body>
+</html>

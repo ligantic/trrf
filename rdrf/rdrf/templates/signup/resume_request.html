@@ -1,0 +1,28 @@
+<!doctype html>
+{% load i18n recaptcha_site_key %}
+{% get_current_language as LANGUAGE_CODE %}
+<html lang="{{ LANGUAGE_CODE|default:'en' }}">
+<head>
+  <meta charset="utf-8">
+  <title>{% translate "Continue registration" %}</title>
+  {% if not sent %}
+    <script src="https://www.recaptcha.net/recaptcha/api.js?hl={{ LANGUAGE_CODE }}"></script>
+  {% endif %}
+</head>
+<body>
+<main>
+  <h1>{% translate "Continue registration" %}</h1>
+  {% if sent %}
+    <p>{% translate "If the details match an eligible registration, a link will be sent to the email address provided." %}</p>
+  {% else %}
+    <form method="post">
+      {% csrf_token %}
+      {{ form.as_p }}
+      <div class="g-recaptcha" data-sitekey="{% recaptcha_site_key %}"></div>
+      <p>{% translate "If you cannot complete the verification, contact the registry support team." %}</p>
+      <button type="submit">{% translate "Request a link" %}</button>
+    </form>
+  {% endif %}
+</main>
+</body>
+</html>

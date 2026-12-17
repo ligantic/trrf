@@ -2,7 +2,7 @@ from unittest.mock import patch
 
 from django.core import mail
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.urls import reverse
 from registry.patients.constants import PatientState
 from registry.patients.models import Patient, PatientStage, PatientStageRule
@@ -15,6 +15,23 @@ from rdrf.models.definition.models import (
     EmailTemplate,
     Registry,
 )
+from rdrf.views.registration_rdrf import RdrfRegistrationView
+
+
+class RegistrationRecaptchaTest(SimpleTestCase):
+    @patch("rdrf.views.registration_rdrf.requests.post")
+    def test_registration_still_verifies_recaptcha(self, post):
+        post.return_value.json.return_value = {"success": True}
+        view = RdrfRegistrationView()
+        view.request = RequestFactory().post(
+            "/", {"g-recaptcha-response": "captcha-token"}
+        )
+
+        self.assertTrue(view.is_recaptcha_valid())
+        self.assertEqual(
+            post.call_args.kwargs["data"]["response"], "captcha-token"
+        )
+        self.assertEqual(post.call_args.kwargs["timeout"], 10)
 
 
 class RegistrationTest(TestCase):

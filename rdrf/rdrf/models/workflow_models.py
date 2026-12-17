@@ -2,10 +2,11 @@ import logging
 import uuid
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.urls import reverse
 from django.utils import timezone
-from django.core.exceptions import ValidationError
+
 from rdrf.events.events import EventType
 from rdrf.helpers.utils import generate_token
 
@@ -179,7 +180,10 @@ class SignupWorkflow(models.Model):
         if not self.is_feature_enabled():
             return True
         if self.signup_state == self.SIGNUP_COMPLETE:
-            return self.email_state == self.EMAIL_VERIFIED
+            return (
+                self.email_state == self.EMAIL_VERIFIED
+                and self.finalisation_state == self.FINALISATION_COMPLETE
+            )
         return False
 
     def requires_onboarding_gate(self):
@@ -206,6 +210,12 @@ class SignupResumeToken(models.Model):
             and self.revoked_at is None
             and self.expires_at > at
         )
+
+
+class SignupResumeRateLimit(models.Model):
+    key = models.CharField(max_length=64, primary_key=True)
+    attempts = models.PositiveIntegerField(default=0)
+    expires_at = models.DateTimeField(db_index=True)
 
 
 class SignupAuditEvent(models.Model):

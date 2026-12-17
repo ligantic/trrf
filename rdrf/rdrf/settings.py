@@ -182,6 +182,7 @@ MIDDLEWARE = [
         "django.middleware.locale.LocaleMiddleware",
         "django.middleware.common.CommonMiddleware",
         "django.contrib.auth.middleware.AuthenticationMiddleware",
+        "registry.common.middleware.SignupAccessGateMiddleware",
         "django_otp.middleware.OTPMiddleware",
         "registry.common.middleware.UserSentryMiddleware",
         "django.middleware.csrf.CsrfViewMiddleware",
@@ -599,7 +600,7 @@ LOGIN_REDIRECT_URL = "{0}/".format(SCRIPT_NAME)
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "rest_framework.authentication.SessionAuthentication",
-        "rest_framework.authentication.TokenAuthentication",
+        "rdrf.auth.signup.SignupTokenAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.DjangoModelPermissions",
@@ -607,6 +608,10 @@ REST_FRAMEWORK = {
     "DEFAULT_VERSIONING_CLASS": "rest_framework.versioning.NamespaceVersioning",
     "DEFAULT_VERSION": "v1",
 }
+
+# Enable only after the signup migrations and the registry onboarding views
+# have been deployed. Individual registries must also enable the feature.
+SIGNUP_ACCESS_GATE_ENABLED = env.get("signup_access_gate_enabled", False)
 
 PROJECT_TITLE = env.get("project_title", "Trial Ready Registry Framework")
 PROJECT_TITLE_LINK = "patientslisting"
@@ -701,6 +706,8 @@ LOGIN_LOG_FILTERED_USERS = env.getlist("login_log_filtered_users", ["newrelic"])
 STRONGHOLD_DEFAULTS = False
 STRONGHOLD_PUBLIC_URLS = (
     r"/account/login",
+    r"^/signup/resume/",
+    r"^/signup/continue/",
     r"/(?P<registry_code>\w+)/register",
     r"/(?P<registry_code>\w+)/embed",
     r"/activate/(?P<activation_key>\w+)/?$",
