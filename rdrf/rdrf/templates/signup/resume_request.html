@@ -1,28 +1,31 @@
-<!doctype html>
+{% extends "signup/base.html" %}
 {% load i18n recaptcha_site_key %}
-{% get_current_language as LANGUAGE_CODE %}
-<html lang="{{ LANGUAGE_CODE|default:'en' }}">
-<head>
-  <meta charset="utf-8">
-  <title>{% translate "Continue registration" %}</title>
+
+{% block extrahead %}
+  {{ block.super }}
   {% if not sent %}
+    {% get_current_language as LANGUAGE_CODE %}
     <script src="https://www.recaptcha.net/recaptcha/api.js?hl={{ LANGUAGE_CODE }}"></script>
   {% endif %}
-</head>
-<body>
-<main>
-  <h1>{% translate "Continue registration" %}</h1>
-  {% if sent %}
-    <p>{% translate "If the details match an eligible registration, a link will be sent to the email address provided." %}</p>
-  {% else %}
-    <form method="post">
-      {% csrf_token %}
-      {{ form.as_p }}
-      <div class="g-recaptcha" data-sitekey="{% recaptcha_site_key %}"></div>
-      <p>{% translate "If you cannot complete the verification, contact the registry support team." %}</p>
-      <button type="submit">{% translate "Request a link" %}</button>
-    </form>
-  {% endif %}
+{% endblock %}
+
+{% block content %}
+<main class="card">
+  <div class="card-header">
+    <h1 class="h5 mb-0">{% translate "Continue registration" %}</h1>
+  </div>
+  <div class="card-body">
+    {% if sent %}
+      <p class="mb-0">{% translate "If the details match an eligible registration, a link will be sent to the email address provided." %}</p>
+    {% else %}
+      <form method="post">
+        {% csrf_token %}
+        {% include "signup/form_fields.html" %}
+        <div class="g-recaptcha mb-3 overflow-auto" data-sitekey="{% recaptcha_site_key %}"></div>
+        <p>{% translate "If you cannot complete the verification, contact the registry support team." %}</p>
+        <button type="submit" class="btn btn-primary">{% translate "Request a link" %}</button>
+      </form>
+    {% endif %}
+  </div>
 </main>
-</body>
-</html>
+{% endblock %}

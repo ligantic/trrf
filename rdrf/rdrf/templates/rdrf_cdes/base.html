@@ -21,7 +21,7 @@
 {% endblock %}
 
 <head>
-    <title>{% project_title %}</title>
+    <title>{% block page_title %}{% project_title %}{% endblock %}</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
 
     <link rel="stylesheet" href="{% static 'vendor/bootstrap-5.1.0/css/' %}{% if LANGUAGE_BIDI %}bootstrap.rtl.min.css{% else %}bootstrap.min.css{% endif %}">
@@ -31,7 +31,9 @@
     <link rel="stylesheet" type="text/css" href="{% static 'vendor/timepicki-2.0.1/css/timepicki.css' %}">
     <link rel="stylesheet" href="{% static 'css/vendor/font-awesome.min.css' %}">
 
+    {% block in_context_translation %}
     {% include "localisation/in_context.html" %}
+    {% endblock %}
 
     {% project_stylesheet as PSS %}
     {% if PSS %}

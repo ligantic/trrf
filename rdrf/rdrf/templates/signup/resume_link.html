@@ -1,24 +1,34 @@
-<!doctype html>
+{% extends "signup/base.html" %}
 {% load i18n static %}
-<html lang="{{ LANGUAGE_CODE|default:'en' }}">
-<head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>{% translate "Continue registration" %}</title></head>
-<body>
-<main>
-  <h1>{% translate "Continue registration" %}</h1>
-  {% if invalid %}
-    <p>{% translate "This link could not be used. It may have expired, or you may need to sign in and open the email link again. Contact support if you need help." %}</p>
-  {% else %}
-    <p>{% translate "Select continue to use your link. If you already have an account, sign in first, then open the link from your email again." %}</p>
-    <p>{% translate "If you are signed in, continuing links this registration to your account." %}</p>
-    <p><a href="{% url 'two_factor:login' %}" target="_blank" rel="noopener noreferrer">{% translate "Sign in" %}</a></p>
-    <form method="post" id="resume-form">
-      {% csrf_token %}
-      <input type="hidden" name="token" id="resume-token">
-      <button type="submit">{% translate "Continue" %}</button>
-    </form>
-    <noscript>{% translate "JavaScript is required to use this link." %}</noscript>
-    <script src="{% static 'js/signup_resume.js' %}"></script>
-  {% endif %}
+
+{# Verification links must not expose their tokens to third-party scripts. #}
+{% block in_context_translation %}{% endblock %}
+
+{% block extrahead %}
+  {{ block.super }}
+  <meta name="referrer" content="same-origin">
+{% endblock %}
+
+{% block content %}
+<main class="card">
+  <div class="card-header">
+    <h1 class="h5 mb-0">{% translate "Continue registration" %}</h1>
+  </div>
+  <div class="card-body">
+    {% if invalid %}
+      <p class="mb-0">{% translate "This link could not be used. It may have expired, or you may need to sign in and open the email link again. Contact support if you need help." %}</p>
+    {% else %}
+      <p>{% translate "Select continue to use your link. If you already have an account, sign in first, then open the link from your email again." %}</p>
+      <p>{% translate "If you are signed in, continuing links this registration to your account." %}</p>
+      <p><a href="{% url 'two_factor:login' %}" target="_blank" rel="noopener noreferrer">{% translate "Sign in" %}</a></p>
+      <form method="post" id="resume-form">
+        {% csrf_token %}
+        <input type="hidden" name="token" id="resume-token">
+        <button type="submit" class="btn btn-primary">{% translate "Continue" %}</button>
+      </form>
+      <noscript>{% translate "JavaScript is required to use this link." %}</noscript>
+      <script src="{% static 'js/signup_resume.js' %}?v=2"></script>
+    {% endif %}
+  </div>
 </main>
-</body>
-</html>
+{% endblock %}

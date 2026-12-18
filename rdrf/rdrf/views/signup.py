@@ -133,7 +133,7 @@ def resume_link(request, signup_id):
             response = render(
                 request, "signup/resume_link.html", {"invalid": True}
             )
-    response["Referrer-Policy"] = "no-referrer"
+    response["Referrer-Policy"] = "same-origin"
     return response
 
 

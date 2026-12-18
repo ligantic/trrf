@@ -1,16 +1,20 @@
-<!doctype html>
+{% extends "signup/base.html" %}
 {% load i18n %}
-<html lang="{{ LANGUAGE_CODE|default:'en' }}">
-<head><meta charset="utf-8"><title>{% translate "Set up your account" %}</title></head>
-<body>
-<main>
-  <h1>{% translate "Set up your account" %}</h1>
-  <p>{% translate "You will sign in using the email address for this registration." %}</p>
-  <form method="post">
-    {% csrf_token %}
-    {{ form.as_p }}
-    <button type="submit">{% translate "Continue" %}</button>
-  </form>
+
+{% block page_title %}{% translate "Set up your account" %}{% endblock %}
+
+{% block content %}
+<main class="card">
+  <div class="card-header">
+    <h1 class="h5 mb-0">{% translate "Set up your account" %}</h1>
+  </div>
+  <div class="card-body">
+    <p>{% translate "You will sign in using the email address for this registration." %}</p>
+    <form method="post">
+      {% csrf_token %}
+      {% include "signup/form_fields.html" %}
+      <button type="submit" class="btn btn-primary">{% translate "Continue" %}</button>
+    </form>
+  </div>
 </main>
-</body>
-</html>
+{% endblock %}

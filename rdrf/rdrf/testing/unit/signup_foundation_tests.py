@@ -9,6 +9,7 @@ from django.contrib.auth import get_user_model
 from django.core import mail
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import close_old_connections, transaction
+from django.template.loader import render_to_string
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -401,6 +402,8 @@ class SignupAccessTests(TestCase):
         data = {"email": "person@example.com", "surname": "Person"}
         response = self.client.post(url, data)
         self.assertContains(response, "reCAPTCHA")
+        self.assertContains(response, 'class="alert alert-danger"')
+        self.assertContains(response, 'class="form-control"', count=2)
         verify.assert_not_called()
         response = self.client.post(
             url, {**data, "g-recaptcha-response": "bad-token"}
@@ -408,6 +411,32 @@ class SignupAccessTests(TestCase):
         self.assertContains(response, "reCAPTCHA")
         verify.assert_called_once_with("bad-token")
         self.assertEqual(len(mail.outbox), 0)
+
+    def test_resume_form_shows_field_errors(self):
+        response = self.client.post(
+            reverse("signup_resume_request", args=["signtest", "patient"]),
+            {"email": "not-an-email", "surname": "Person"},
+        )
+        self.assertContains(response, "Enter a valid email address.")
+        self.assertContains(response, 'for="id_email"')
+        self.assertContains(response, 'id="id_email_error"')
+        self.assertContains(response, 'value="not-an-email"')
+
+    def test_resume_link_does_not_load_in_context_translation_script(self):
+        response = self.client.get(
+            reverse("signup_resume_link", args=[self.signup.pk])
+        )
+        request = response.wsgi_request
+        request.LANGUAGE_CODE = "pseudo"
+        context = {
+            "ENABLE_CROWDIN_IN_CONTEXT_TRANSLATION": True,
+            "CROWDIN_IN_CONTEXT_PROJECT_ID": "test",
+            "CROWDIN_IN_CONTEXT_DOMAIN": "test",
+        }
+        base = render_to_string("rdrf_cdes/base.html", context, request)
+        signup = render_to_string("signup/resume_link.html", context, request)
+        self.assertIn("cdn.crowdin.com/jipt/jipt.js", base)
+        self.assertNotIn("cdn.crowdin.com/jipt/jipt.js", signup)
 
     @patch(
         "rdrf.views.registration_rdrf.requests.post",
@@ -470,15 +499,25 @@ class SignupAccessTests(TestCase):
             client.post(url, {"token": "invalid"}).status_code, 403
         )
         secret = issue_resume_token(self.signup)
-        client.get(url)
+        response = client.get(url)
+        self.assertEqual(response["Referrer-Policy"], "same-origin")
+        self.assertContains(response, 'name="referrer" content="same-origin"')
+        data = {
+            "token": secret,
+            "csrfmiddlewaretoken": client.cookies[
+                settings.CSRF_COOKIE_NAME
+            ].value,
+        }
+        response = client.post(url, data, HTTP_ORIGIN="null")
+        self.assertEqual(response.status_code, 403)
+        self.signup.refresh_from_db()
+        self.assertEqual(
+            self.signup.email_state, SignupWorkflow.EMAIL_UNVERIFIED
+        )
         response = client.post(
             url,
-            {
-                "token": secret,
-                "csrfmiddlewaretoken": client.cookies[
-                    settings.CSRF_COOKIE_NAME
-                ].value,
-            },
+            data,
+            HTTP_ORIGIN="http://testserver",
         )
         self.assertEqual(response.status_code, 302)
 
@@ -522,12 +561,13 @@ class SignupAccessTests(TestCase):
         secret = issue_resume_token(self.signup)
         self.client.post(link, {"token": secret})
         self.assertEqual(Client().post(setup, data).status_code, 403)
-        self.assertEqual(
-            self.client.post(
-                setup, {"new_password1": "a", "new_password2": "a"}
-            ).status_code,
-            200,
+        response = self.client.post(
+            setup, {"new_password1": "a", "new_password2": "a"}
         )
+        self.assertContains(response, "This password is too short.")
+        self.assertContains(response, 'for="id_new_password1"')
+        self.assertContains(response, 'id="id_new_password1_helptext"')
+        self.assertContains(response, 'class="form-control"', count=2)
         self.assertFalse(
             get_user_model()
             .objects.filter(email=self.signup.contact_email)
