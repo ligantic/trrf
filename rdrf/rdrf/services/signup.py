@@ -574,6 +574,56 @@ def change_signup_contact_email(signup, email, session_key=None, actor=None):
     return locked
 
 
+@transaction.atomic
+def update_signup_contact(
+    signup,
+    expected_revision,
+    email,
+    surname,
+    payload,
+    current_step="",
+    actor=None,
+    session_key=None,
+):
+    locked = (
+        SignupWorkflow.objects.select_for_update()
+        .select_related("registry")
+        .get(pk=signup.pk)
+    )
+    if not can_access_draft(locked, session_key, actor):
+        raise PermissionDenied("You cannot access this signup draft.")
+    if locked.signup_state != SignupWorkflow.SIGNUP_DRAFT:
+        raise ValidationError("Only a draft contact can be changed.")
+    if locked.revision != expected_revision:
+        raise ValidationError("Signup draft changed; reload before saving.")
+    if locked.initiating_user_id:
+        raise ValidationError("Contact changes require support.")
+    surname = normalize_surname(surname)
+    if not surname or len(surname) > 150:
+        raise ValidationError("A valid contact surname is required.")
+    validate_signup_payload(payload)
+    locked = change_signup_contact_email(
+        locked, email, session_key=session_key, actor=actor
+    )
+    if surname != locked.contact_surname:
+        locked.resume_tokens.filter(
+            used_at__isnull=True, revoked_at__isnull=True
+        ).update(revoked_at=timezone.now())
+        locked.contact_surname = surname
+        locked.save(update_fields=["contact_surname", "updated_at"])
+        SignupAuditEvent.objects.create(
+            signup=locked, actor=actor, action="contact_surname_changed"
+        )
+    return update_signup_payload(
+        locked,
+        expected_revision,
+        payload,
+        current_step=current_step,
+        actor=actor,
+        session_key=session_key,
+    )
+
+
 def unfinished_signup_for_user(user):
     if not user or not user.is_authenticated:
         return SignupWorkflow.objects.none()
