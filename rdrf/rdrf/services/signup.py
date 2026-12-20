@@ -681,24 +681,39 @@ def _resume_rate_limit(kind, value, limit, now):
     return attempts <= limit
 
 
-def request_resume(registry, role, email, surname, remote_address):
+def request_resume(
+    registry, role, email, surname, remote_address, signup_id=None
+):
     if not getattr(
         settings, "SIGNUP_ACCESS_GATE_ENABLED", False
     ) or not registry.has_feature(RegistryFeatures.SIGNUP):
-        return
+        return False
     now = timezone.now()
     SignupResumeRateLimit.objects.filter(expires_at__lte=now).delete()
     if not _resume_rate_limit("ip", remote_address, 30, now):
-        return
+        return False
     if not _resume_rate_limit("email", normalize_email(email), 5, now):
-        return
-    signup = find_resume_signup(registry, role, email, surname)
+        return False
+    if signup_id is None:
+        signup = find_resume_signup(registry, role, email, surname)
+    else:
+        signup = SignupWorkflow.objects.filter(
+            pk=signup_id,
+            registry=registry,
+            initiating_role=role,
+            contact_email=normalize_email(email),
+            contact_surname=normalize_surname(surname),
+            signup_state__in=[
+                SignupWorkflow.SIGNUP_DRAFT,
+                SignupWorkflow.SIGNUP_SUBMITTED,
+            ],
+        ).first()
     if signup is None:
-        return
+        return False
     try:
         secret = issue_resume_token(signup)
     except ValidationError:
-        return
+        return False
     url = make_full_url(reverse("signup_resume_link", args=[signup.pk]))
     url = f"{url}#{secret}"
     send_mail(
@@ -709,3 +724,40 @@ def request_resume(registry, role, email, surname, remote_address):
         [signup.contact_email],
         fail_silently=False,
     )
+    return True
+
+
+@transaction.atomic
+def reopen_signup_for_edit(
+    signup, expected_revision, session_key=None, actor=None
+):
+    locked = SignupWorkflow.objects.select_for_update().get(pk=signup.pk)
+    if not can_access_draft(locked, session_key, actor):
+        raise PermissionDenied("You cannot access this signup draft.")
+    if (
+        locked.signup_state != SignupWorkflow.SIGNUP_SUBMITTED
+        or locked.email_state != SignupWorkflow.EMAIL_UNVERIFIED
+    ):
+        raise ValidationError("This submitted signup can no longer be edited.")
+    if locked.revision != expected_revision:
+        raise ValidationError("Signup draft changed; reload before saving.")
+
+    locked.signup_state = SignupWorkflow.SIGNUP_DRAFT
+    locked.submitted_at = None
+    locked.resume_tokens.filter(
+        used_at__isnull=True, revoked_at__isnull=True
+    ).update(revoked_at=timezone.now())
+    locked.save(
+        update_fields=["signup_state", "submitted_at", "updated_at"]
+    )
+    SignupAuditEvent.objects.create(
+        signup=locked,
+        actor=actor,
+        action="state_transition",
+        from_state=SignupWorkflow.SIGNUP_SUBMITTED,
+        to_state=SignupWorkflow.SIGNUP_DRAFT,
+        metadata={"reason": "edited_before_email_verification"},
+    )
+    signup.signup_state = locked.signup_state
+    signup.submitted_at = locked.submitted_at
+    return locked
