@@ -729,14 +729,17 @@ def request_resume(
 
 @transaction.atomic
 def reopen_signup_for_edit(
-    signup, expected_revision, session_key=None, actor=None
+    signup, expected_revision, session_key=None, actor=None, allow_verified=False
 ):
     locked = SignupWorkflow.objects.select_for_update().get(pk=signup.pk)
     if not can_access_draft(locked, session_key, actor):
         raise PermissionDenied("You cannot access this signup draft.")
     if (
         locked.signup_state != SignupWorkflow.SIGNUP_SUBMITTED
-        or locked.email_state != SignupWorkflow.EMAIL_UNVERIFIED
+        or (
+            locked.email_state != SignupWorkflow.EMAIL_UNVERIFIED
+            and (not allow_verified or locked.initiating_user_id is not None)
+        )
     ):
         raise ValidationError("This submitted signup can no longer be edited.")
     if locked.revision != expected_revision:
@@ -756,7 +759,13 @@ def reopen_signup_for_edit(
         action="state_transition",
         from_state=SignupWorkflow.SIGNUP_SUBMITTED,
         to_state=SignupWorkflow.SIGNUP_DRAFT,
-        metadata={"reason": "edited_before_email_verification"},
+        metadata={
+            "reason": (
+                "edited_before_email_verification"
+                if locked.email_state == SignupWorkflow.EMAIL_UNVERIFIED
+                else "edited_before_account_creation"
+            )
+        },
     )
     signup.signup_state = locked.signup_state
     signup.submitted_at = locked.submitted_at
