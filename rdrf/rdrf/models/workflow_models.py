@@ -105,7 +105,6 @@ class SignupWorkflow(models.Model):
         related_name="patient_signups",
         on_delete=models.SET_NULL,
     )
-
     payload = models.JSONField(default=dict)
     payload_schema = models.CharField(max_length=200)
     revision = models.PositiveIntegerField(default=1)
@@ -189,6 +188,17 @@ class SignupWorkflow(models.Model):
 
     def requires_onboarding_gate(self):
         return self.is_feature_enabled() and not self.is_normal_access_allowed()
+
+
+class SignupReviewDraft(models.Model):
+    source = models.OneToOneField(
+        SignupWorkflow, related_name="review_link", on_delete=models.PROTECT
+    )
+    draft = models.OneToOneField(
+        SignupWorkflow, related_name="source_link", on_delete=models.PROTECT
+    )
+    source_revision = models.PositiveIntegerField()
+    invitation_sent_at = models.DateTimeField(blank=True, null=True)
 
 
 class SignupResumeToken(models.Model):

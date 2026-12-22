@@ -1,6 +1,7 @@
 import hashlib
 import json
 import secrets
+import smtplib
 import unicodedata
 from datetime import timedelta
 
@@ -24,6 +25,7 @@ from rdrf.models.workflow_models import (
     SignupAuditEvent,
     SignupResumeRateLimit,
     SignupResumeToken,
+    SignupReviewDraft,
     SignupWorkflow,
 )
 
@@ -138,6 +140,30 @@ def can_access_draft(signup, session_key, user=None):
     )
 
 
+def can_review_draft(source, draft, user, session_key):
+    link = SignupReviewDraft.objects.filter(source=source, draft=draft).first()
+    if (
+        link is None
+        or link.source_revision != source.revision
+        or source.registry_id != draft.registry_id
+        or draft.initiating_role != SignupWorkflow.ROLE_PATIENT
+        or draft.email_state != SignupWorkflow.EMAIL_VERIFIED
+        or not can_access_draft(draft, session_key, user)
+    ):
+        return False
+    if user is not None and user.is_authenticated:
+        return (
+            user.is_active
+            and not user.is_locked
+            and (
+                not user.require_2_fact_auth
+                or getattr(user, "is_verified", lambda: False)()
+            )
+            and source.patient_user_id == user.pk
+        )
+    return source.patient_user_id is None and draft.initiating_user_id is None
+
+
 @transaction.atomic
 def create_signup(
     registry,
@@ -194,6 +220,204 @@ def create_signup(
         metadata={"role": initiating_role, "schema": payload_schema},
     )
     return signup
+
+
+@transaction.atomic
+def create_review_draft(
+    signup,
+    expected_revision,
+    recipient_email,
+    recipient_surname,
+    payload_schema,
+    session_key=None,
+    actor=None,
+):
+    source = (
+        SignupWorkflow.objects.select_for_update()
+        .select_related("registry")
+        .get(pk=signup.pk)
+    )
+    if not can_access_draft(source, session_key, actor):
+        raise PermissionDenied("You cannot invite a reviewer.")
+    if actor is not None and actor.is_authenticated and (
+        not actor.is_active
+        or actor.is_locked
+        or (
+            actor.require_2_fact_auth
+            and not getattr(actor, "is_verified", lambda: False)()
+        )
+    ):
+        raise PermissionDenied("You cannot invite a reviewer.")
+    if (
+        source.initiating_role != SignupWorkflow.ROLE_CARER
+        or source.signup_state != SignupWorkflow.SIGNUP_SUBMITTED
+        or source.submitted_at is None
+        or source.email_state != SignupWorkflow.EMAIL_VERIFIED
+        or source.patient_review_state != SignupWorkflow.REVIEW_NOT_REQUIRED
+    ):
+        raise ValidationError("This signup is not available for invitation.")
+    if type(expected_revision) is not int or source.revision != expected_revision:
+        raise ValidationError("Signup changed; reload before inviting.")
+    draft = create_signup(
+        source.registry,
+        SignupWorkflow.ROLE_PATIENT,
+        recipient_email,
+        recipient_surname,
+        payload_schema,
+        payload={},
+        expires_at=source.expires_at,
+    )
+    SignupReviewDraft.objects.create(
+        source=source, draft=draft, source_revision=source.revision
+    )
+    source.patient_review_state = SignupWorkflow.REVIEW_PENDING
+    source.save(update_fields=["patient_review_state", "updated_at"])
+    SignupAuditEvent.objects.create(
+        signup=source,
+        actor=actor if actor is not None and actor.is_authenticated else None,
+        action="review_invited",
+        metadata={"revision": source.revision, "review_draft": str(draft.pk)},
+    )
+    return draft
+
+
+@transaction.atomic
+@sensitive_variables("password")
+def create_review_patient_account(draft, session_key, user, password, expected_revision):
+    source_id = (
+        SignupReviewDraft.objects.filter(draft_id=draft.pk)
+        .values_list("source_id", flat=True)
+        .first()
+    )
+    if source_id is None:
+        raise PermissionDenied("Account setup is not available.")
+    source = (
+        SignupWorkflow.objects.select_for_update()
+        .select_related("registry")
+        .get(pk=source_id)
+    )
+    locked = (
+        SignupWorkflow.objects.select_for_update()
+        .select_related("registry")
+        .get(pk=draft.pk)
+    )
+    link = SignupReviewDraft.objects.get(source=source, draft=locked)
+    if (
+        not is_resume_eligible(source)
+        or source.initiating_role != SignupWorkflow.ROLE_CARER
+        or source.signup_state != SignupWorkflow.SIGNUP_SUBMITTED
+        or source.email_state != SignupWorkflow.EMAIL_VERIFIED
+        or source.patient_review_state not in (
+            SignupWorkflow.REVIEW_APPROVED, SignupWorkflow.REVIEW_REJECTED,
+        )
+        or (
+            source.patient_review_state == SignupWorkflow.REVIEW_APPROVED
+            and source.accepted_revision != source.revision
+        )
+        or source.patient_user_id is not None
+        or locked.initiating_role != SignupWorkflow.ROLE_PATIENT
+        or link.source_revision != source.revision
+        or locked.registry_id != source.registry_id
+        or locked.signup_state != SignupWorkflow.SIGNUP_SUBMITTED
+        or type(expected_revision) is not int
+        or locked.revision != expected_revision
+    ):
+        raise PermissionDenied("Account setup is not available.")
+    account = create_verified_signup_account(locked, session_key, user, password)
+    source.patient_user = account
+    source.save(update_fields=["patient_user", "updated_at"])
+    SignupAuditEvent.objects.create(
+        signup=source,
+        actor=account,
+        action="reviewer_account_created",
+        metadata={"revision": source.revision},
+    )
+    return account
+
+
+@transaction.atomic
+def update_review_replacement_contact(
+    draft, expected_revision, surname, payload, actor, session_key
+):
+    link = SignupReviewDraft.objects.get(draft_id=draft.pk)
+    source = SignupWorkflow.objects.select_for_update().get(pk=link.source_id)
+    locked = (
+        SignupWorkflow.objects.select_for_update()
+        .select_related("registry")
+        .get(pk=draft.pk)
+    )
+    if (
+        not can_review_draft(source, locked, actor, session_key)
+        or source.patient_review_state != SignupWorkflow.REVIEW_REJECTED
+        or source.revision != link.source_revision
+        or locked.email_state != SignupWorkflow.EMAIL_VERIFIED
+        or locked.signup_state != SignupWorkflow.SIGNUP_DRAFT
+        or locked.payload
+        or not can_access_draft(locked, session_key, actor)
+    ):
+        raise PermissionDenied("Replacement contact is unavailable.")
+    if type(expected_revision) is not int or locked.revision != expected_revision:
+        raise ValidationError("Signup changed; reload before saving.")
+    surname = normalize_surname(surname)
+    if not surname or len(surname) > 150:
+        raise ValidationError("A valid contact surname is required.")
+    locked.resume_tokens.filter(
+        used_at__isnull=True, revoked_at__isnull=True
+    ).update(revoked_at=timezone.now())
+    locked.contact_surname = surname
+    locked.save(update_fields=["contact_surname", "updated_at"])
+    SignupAuditEvent.objects.create(
+        signup=locked,
+        actor=actor if actor is not None and actor.is_authenticated else None,
+        action="replacement_contact_set",
+    )
+    return update_signup_payload(
+        locked, expected_revision, payload, current_step="details",
+        actor=actor if actor is not None and actor.is_authenticated else None,
+        session_key=session_key,
+    )
+
+
+@transaction.atomic
+def reopen_review_patient_for_edit(draft, expected_revision, actor, session_key):
+    link = SignupReviewDraft.objects.get(draft_id=draft.pk)
+    source = SignupWorkflow.objects.select_for_update().get(pk=link.source_id)
+    locked = (
+        SignupWorkflow.objects.select_for_update()
+        .select_related("registry")
+        .get(pk=draft.pk)
+    )
+    if (
+        not can_review_draft(source, locked, actor, session_key)
+        or source.patient_review_state not in (
+            SignupWorkflow.REVIEW_APPROVED, SignupWorkflow.REVIEW_REJECTED,
+        )
+        or source.revision != link.source_revision
+        or locked.patient_user_id is not None
+        or locked.email_state != SignupWorkflow.EMAIL_VERIFIED
+        or locked.signup_state != SignupWorkflow.SIGNUP_SUBMITTED
+        or not can_access_draft(locked, session_key, actor)
+    ):
+        raise PermissionDenied("This registration cannot be edited.")
+    if type(expected_revision) is not int or locked.revision != expected_revision:
+        raise ValidationError("Signup changed; reload before saving.")
+    locked.signup_state = SignupWorkflow.SIGNUP_DRAFT
+    locked.submitted_at = None
+    locked.resume_tokens.filter(
+        used_at__isnull=True, revoked_at__isnull=True
+    ).update(revoked_at=timezone.now())
+    locked.save(update_fields=["signup_state", "submitted_at", "updated_at"])
+    SignupAuditEvent.objects.create(
+        signup=locked,
+        actor=actor if actor is not None and actor.is_authenticated else None,
+        action="state_transition",
+        from_state=SignupWorkflow.SIGNUP_SUBMITTED,
+        to_state=SignupWorkflow.SIGNUP_DRAFT,
+        metadata={"reason": "review_patient_edited"},
+    )
+    draft.signup_state = locked.signup_state
+    draft.submitted_at = locked.submitted_at
+    return locked
 
 
 @transaction.atomic
@@ -273,9 +497,13 @@ def transition_signup(signup, to_state, actor=None, submitted=False):
             raise ValidationError("Email verification is required.")
         if (
             locked.initiating_role == SignupWorkflow.ROLE_CARER
-            and locked.patient_review_state != SignupWorkflow.REVIEW_APPROVED
+            and (
+                locked.patient_review_state != SignupWorkflow.REVIEW_APPROVED
+                or locked.accepted_revision != locked.revision
+                or not locked.patient_user_id
+            )
         ):
-            raise ValidationError("Patient approval is required.")
+            raise ValidationError("Current patient approval is required.")
     if (
         to_state == SignupWorkflow.SIGNUP_COMPLETE
         and locked.finalisation_state != SignupWorkflow.FINALISATION_COMPLETE
@@ -298,6 +526,65 @@ def transition_signup(signup, to_state, actor=None, submitted=False):
     )
     signup.signup_state = locked.signup_state
     signup.submitted_at = locked.submitted_at
+    return locked
+
+
+@transaction.atomic
+def review_signup(
+    signup, expected_revision, decision, actor, *, draft=None, session_key=None
+):
+    locked = (
+        SignupWorkflow.objects.select_for_update()
+        .select_related("registry")
+        .get(pk=signup.pk)
+    )
+    authenticated_reviewer = (
+        actor is not None
+        and actor.is_authenticated
+        and actor.is_active
+        and not actor.is_locked
+        and (
+            not actor.require_2_fact_auth
+            or getattr(actor, "is_verified", lambda: False)()
+        )
+        and locked.patient_user_id == actor.pk
+    )
+    if not authenticated_reviewer and not (
+        draft is not None and can_review_draft(locked, draft, actor, session_key)
+    ):
+        raise PermissionDenied("You cannot review this signup.")
+    if (
+        not is_resume_eligible(locked)
+        or locked.initiating_role != SignupWorkflow.ROLE_CARER
+        or locked.signup_state != SignupWorkflow.SIGNUP_SUBMITTED
+        or locked.submitted_at is None
+        or locked.email_state != SignupWorkflow.EMAIL_VERIFIED
+        or locked.patient_review_state != SignupWorkflow.REVIEW_PENDING
+    ):
+        raise ValidationError("This signup is not available for review.")
+    if type(expected_revision) is not int or locked.revision != expected_revision:
+        raise ValidationError("Signup changed; reload before reviewing.")
+    if decision not in (
+        SignupWorkflow.REVIEW_APPROVED,
+        SignupWorkflow.REVIEW_REJECTED,
+    ):
+        raise ValidationError("Invalid review decision.")
+
+    locked.patient_review_state = decision
+    locked.accepted_revision = (
+        locked.revision if decision == SignupWorkflow.REVIEW_APPROVED else None
+    )
+    locked.save(
+        update_fields=["patient_review_state", "accepted_revision", "updated_at"]
+    )
+    SignupAuditEvent.objects.create(
+        signup=locked,
+        actor=actor if actor is not None and actor.is_authenticated else None,
+        action="patient_reviewed",
+        from_state=SignupWorkflow.REVIEW_PENDING,
+        to_state=decision,
+        metadata={"revision": locked.revision},
+    )
     return locked
 
 
@@ -345,6 +632,23 @@ def find_resume_signup(
     )
 
 
+def find_latest_resume_signup(registry, contact_email, candidate_roles):
+    return (
+        SignupWorkflow.objects.filter(
+            registry=registry,
+            initiating_role__in=candidate_roles,
+            contact_email=normalize_email(contact_email),
+            signup_state__in=[
+                SignupWorkflow.SIGNUP_DRAFT,
+                SignupWorkflow.SIGNUP_SUBMITTED,
+            ],
+        )
+        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+        .order_by("-updated_at", "-pk")
+        .first()
+    )
+
+
 @transaction.atomic
 def issue_resume_token(signup, lifetime_minutes=30):
     signup = (
@@ -371,7 +675,15 @@ def issue_resume_token(signup, lifetime_minutes=30):
 
 
 @transaction.atomic
-def consume_resume_token(signup, secret, original_session_key=None, user=None):
+def consume_resume_token(
+    signup,
+    secret,
+    original_session_key=None,
+    user=None,
+    *,
+    report_existing_account=False,
+):
+    """Return None for a verified anonymous account conflict when requested."""
     if not secret or not original_session_key:
         return False
     signup = (
@@ -395,6 +707,19 @@ def consume_resume_token(signup, secret, original_session_key=None, user=None):
     _lock_user_identities()
     if user is not None and authenticated:
         user.refresh_from_db()
+    if (
+        report_existing_account
+        and not authenticated
+        and _matching_email_users(signup.contact_email).exists()
+    ):
+        token.used_at = timezone.now()
+        token.save(update_fields=["used_at"])
+        SignupAuditEvent.objects.create(
+            signup=signup,
+            action="resume_account_conflict",
+            metadata={"token_id": str(token.id)},
+        )
+        return None
     newly_linked = False
     if signup.initiating_user_id:
         if (
@@ -682,8 +1007,17 @@ def _resume_rate_limit(kind, value, limit, now):
 
 
 def request_resume(
-    registry, role, email, surname, remote_address, signup_id=None
+    registry,
+    role,
+    email,
+    surname,
+    remote_address,
+    signup_id=None,
+    *,
+    candidate_roles=None,
 ):
+    if signup_id is not None and candidate_roles is not None:
+        raise ValueError("A specific signup cannot have candidate roles.")
     if not getattr(
         settings, "SIGNUP_ACCESS_GATE_ENABLED", False
     ) or not registry.has_feature(RegistryFeatures.SIGNUP):
@@ -694,7 +1028,11 @@ def request_resume(
         return False
     if not _resume_rate_limit("email", normalize_email(email), 5, now):
         return False
-    if signup_id is None:
+    if signup_id is None and candidate_roles is not None:
+        signup = find_latest_resume_signup(registry, email, candidate_roles)
+        if signup and signup.contact_surname != normalize_surname(surname):
+            signup = None
+    elif signup_id is None:
         signup = find_resume_signup(registry, role, email, surname)
     else:
         signup = SignupWorkflow.objects.filter(
@@ -716,7 +1054,7 @@ def request_resume(
         return False
     url = make_full_url(reverse("signup_resume_link", args=[signup.pk]))
     url = f"{url}#{secret}"
-    send_mail(
+    delivered = send_mail(
         "Continue your registration",
         f"Use this link to continue your registration:\n\n{url}\n\n"
         "The link expires in 30 minutes and can only be used once.",
@@ -724,6 +1062,8 @@ def request_resume(
         [signup.contact_email],
         fail_silently=False,
     )
+    if delivered != 1:
+        raise smtplib.SMTPException("Signup email was not accepted for delivery.")
     return True
 
 
@@ -736,6 +1076,10 @@ def reopen_signup_for_edit(
         raise PermissionDenied("You cannot access this signup draft.")
     if (
         locked.signup_state != SignupWorkflow.SIGNUP_SUBMITTED
+        or (
+            locked.initiating_role == SignupWorkflow.ROLE_CARER
+            and locked.patient_review_state != SignupWorkflow.REVIEW_NOT_REQUIRED
+        )
         or (
             locked.email_state != SignupWorkflow.EMAIL_UNVERIFIED
             and (not allow_verified or locked.initiating_user_id is not None)

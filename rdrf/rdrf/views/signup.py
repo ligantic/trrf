@@ -98,7 +98,7 @@ def resume_request(request, registry_code, role):
 @never_cache
 @csrf_protect
 @require_http_methods(["GET", "POST"])
-def resume_link(request, signup_id):
+def resume_link(request, signup_id, *, account_conflict_template=None):
     if request.method == "GET":
         response = render(
             request, "signup/resume_link.html", {"invalid": False}
@@ -113,6 +113,7 @@ def resume_link(request, signup_id):
                 request.POST.get("token", ""),
                 request.session.session_key,
                 request.user,
+                report_existing_account=account_conflict_template is not None,
             )
             if valid:
                 request.session.cycle_key()
@@ -121,7 +122,9 @@ def resume_link(request, signup_id):
                         request.session.session_key
                     )
                 )
-        if valid:
+        if valid is None:
+            response = render(request, account_conflict_template, status=409)
+        elif valid:
             signup.refresh_from_db()
             destination = (
                 "signup_continue"

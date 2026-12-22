@@ -23,10 +23,14 @@ from rdrf.services.signup import (
     can_access_draft,
     change_signup_contact_email,
     consume_resume_token,
+    create_review_draft,
+    create_review_patient_account,
     create_signup,
     create_verified_signup_account,
     find_resume_signup,
     issue_resume_token,
+    reopen_signup_for_edit,
+    review_signup,
     set_email_verified,
     signup_requiring_onboarding,
     transition_signup,
@@ -141,6 +145,68 @@ class SignupFoundationTests(TestCase):
         )
 
         self.assertEqual(found.pk, newer.pk)
+
+    @patch("rdrf.services.signup.send_mail", return_value=1)
+    @patch("rdrf.services.signup.make_full_url", return_value="https://example.test/")
+    @patch("rdrf.services.signup.issue_resume_token", return_value="synthetic")
+    def test_resume_latest_email_across_roles_checks_selected_surname(
+        self, issue_token, full_url, send_mail
+    ):
+        patient = create_signup(
+            self.registry, "patient", "person@example.test", "Older", "test.v1"
+        )
+        carer = create_signup(
+            self.registry, "carer", "person@example.test", "Newer", "test.v1"
+        )
+        expired = create_signup(
+            self.registry, "patient", "person@example.test", "Expired", "test.v1"
+        )
+        other_registry = Registry.objects.create(code="other")
+        other_registry.add_feature(RegistryFeatures.SIGNUP)
+        other_registry.save()
+        other = create_signup(
+            other_registry, "patient", "person@example.test", "Other", "test.v1"
+        )
+        now = timezone.now()
+        SignupWorkflow.objects.filter(pk=patient.pk).update(updated_at=now)
+        SignupWorkflow.objects.filter(pk=carer.pk).update(
+            updated_at=now + timedelta(seconds=1)
+        )
+        SignupWorkflow.objects.filter(pk=expired.pk).update(
+            updated_at=now + timedelta(seconds=2),
+            expires_at=now - timedelta(seconds=1),
+        )
+        SignupWorkflow.objects.filter(pk=other.pk).update(
+            updated_at=now + timedelta(seconds=3)
+        )
+        roles = ["patient", "carer"]
+        args = (self.registry, None, " PERSON@EXAMPLE.TEST ", "Older", "127.0.0.1")
+        self.assertFalse(signup_service.request_resume(*args, candidate_roles=roles))
+        issue_token.assert_not_called()
+        send_mail.assert_not_called()
+
+        args = (self.registry, None, " PERSON@EXAMPLE.TEST ", "newer", "127.0.0.1")
+        self.assertTrue(signup_service.request_resume(*args, candidate_roles=roles))
+        self.assertEqual(issue_token.call_args.args[0].pk, carer.pk)
+
+        args = (self.registry, None, "person@example.test", "Older", "127.0.0.1")
+        self.assertTrue(signup_service.request_resume(*args, candidate_roles=["patient"]))
+        self.assertEqual(issue_token.call_args.args[0].pk, patient.pk)
+
+    def test_latest_resume_tie_is_deterministic(self):
+        first = create_signup(
+            self.registry, "patient", "person@example.test", "Person", "test.v1"
+        )
+        second = create_signup(
+            self.registry, "carer", "person@example.test", "Person", "test.v1"
+        )
+        SignupWorkflow.objects.filter(pk__in=[first.pk, second.pk]).update(
+            updated_at=timezone.now()
+        )
+        selected = signup_service.find_latest_resume_signup(
+            self.registry, "person@example.test", ["patient", "carer"]
+        )
+        self.assertEqual(str(selected.pk), max(str(first.pk), str(second.pk)))
 
     def test_resume_token_is_single_use_and_bound_to_signup(self):
         signup = create_signup(
@@ -269,6 +335,195 @@ class SignupFoundationTests(TestCase):
         set_email_verified(signup)
         with self.assertRaises(ValidationError):
             transition_signup(signup, SignupWorkflow.SIGNUP_FINALISING)
+
+    def _reviewable_carer_signup(self):
+        patient = get_user_model().objects.create_user(
+            username="participant@example.com",
+            email="participant@example.com",
+            password="Synthetic-password-123",
+            is_active=True,
+        )
+        signup = create_signup(
+            self.registry,
+            "carer",
+            "carer@example.com",
+            "Carer",
+            "registry.signup.v1",
+            {"answer": "synthetic"},
+            original_session_key="owner",
+        )
+        transition_signup(
+            signup, SignupWorkflow.SIGNUP_SUBMITTED, submitted=True
+        )
+        set_email_verified(signup)
+        signup.patient_user = patient
+        signup.patient_review_state = SignupWorkflow.REVIEW_PENDING
+        signup.save(update_fields=["patient_user", "patient_review_state"])
+        return signup, patient
+
+    def test_review_invitation_requires_verified_current_submission(self):
+        signup = create_signup(
+            self.registry,
+            "carer",
+            "carer@example.com",
+            "Carer",
+            "registry.carer.v1",
+            {"answer": "synthetic"},
+            original_session_key="owner",
+        )
+        transition_signup(
+            signup, SignupWorkflow.SIGNUP_SUBMITTED, submitted=True
+        )
+        with self.assertRaises(ValidationError):
+            create_review_draft(
+                signup, signup.revision, "patient@example.com", "Patient",
+                "registry.patient.v1", session_key="owner",
+            )
+        set_email_verified(signup)
+        with self.assertRaises(PermissionDenied):
+            create_review_draft(
+                signup, signup.revision, "patient@example.com", "Patient",
+                "registry.patient.v1", session_key="other",
+            )
+        with self.assertRaises(ValidationError):
+            create_review_draft(
+                signup, signup.revision + 1, "patient@example.com", "Patient",
+                "registry.patient.v1", session_key="owner",
+            )
+        draft = create_review_draft(
+            signup, signup.revision, "patient@example.com", "Patient",
+            "registry.patient.v1", session_key="owner",
+        )
+        self.assertEqual(draft.payload, {})
+        self.assertEqual(draft.source_link.source_id, signup.pk)
+        self.assertEqual(draft.source_link.source_revision, signup.revision)
+        signup.refresh_from_db()
+        self.assertEqual(signup.patient_review_state, SignupWorkflow.REVIEW_PENDING)
+        with self.assertRaises(ValidationError):
+            create_review_draft(
+                signup, signup.revision, "other@example.com", "Other",
+                "registry.patient.v1", session_key="owner",
+            )
+
+    def test_review_account_requires_recipient_verification(self):
+        signup = create_signup(
+            self.registry, "carer", "carer@example.com", "Carer",
+            "registry.carer.v1", {"answer": "synthetic"},
+            original_session_key="owner",
+        )
+        transition_signup(
+            signup, SignupWorkflow.SIGNUP_SUBMITTED, submitted=True
+        )
+        set_email_verified(signup)
+        draft = create_review_draft(
+            signup, signup.revision, "patient@example.com", "Patient",
+            "registry.patient.v1", session_key="owner",
+        )
+        with self.assertRaises(PermissionDenied):
+            create_review_patient_account(
+                draft, "patient-session", None, "Synthetic!Pass52", draft.revision
+            )
+        secret = issue_resume_token(draft)
+        self.assertTrue(consume_resume_token(draft, secret, "patient-session"))
+        with self.assertRaises(PermissionDenied):
+            create_review_patient_account(
+                draft, "patient-session", None, "Synthetic!Pass52", draft.revision
+            )
+        draft.refresh_from_db()
+        review_signup(
+            signup, signup.revision, SignupWorkflow.REVIEW_APPROVED, None,
+            draft=draft, session_key="patient-session",
+        )
+        transition_signup(draft, SignupWorkflow.SIGNUP_SUBMITTED, submitted=True)
+        with self.assertRaises(PermissionDenied):
+            create_review_patient_account(
+                draft, "other-session", None, "Synthetic!Pass52", draft.revision
+            )
+        with self.assertRaises(PermissionDenied):
+            create_review_patient_account(
+                draft, "patient-session", None, "Synthetic!Pass52", draft.revision + 1
+            )
+        account = create_review_patient_account(
+            draft, "patient-session", None, "Synthetic!Pass52", draft.revision
+        )
+        signup.refresh_from_db()
+        draft.refresh_from_db()
+        self.assertEqual(signup.patient_user, account)
+        self.assertEqual(draft.initiating_user, account)
+        self.assertEqual(draft.payload, {})
+        self.assertFalse(consume_resume_token(draft, secret, "other-session"))
+
+    def test_patient_approval_is_revision_bound_and_does_not_grant_access(self):
+        signup, patient = self._reviewable_carer_signup()
+        reviewed = review_signup(
+            signup, signup.revision, SignupWorkflow.REVIEW_APPROVED, patient
+        )
+        self.assertEqual(reviewed.accepted_revision, signup.revision)
+        self.assertEqual(
+            reviewed.carer_access_state, SignupWorkflow.ACCESS_NOT_REQUESTED
+        )
+        self.assertEqual(
+            reviewed.consent_state, SignupWorkflow.CONSENT_NOT_RECORDED
+        )
+        self.assertEqual(reviewed.payload, {"answer": "synthetic"})
+        event = reviewed.audit_events.get(action="patient_reviewed")
+        self.assertEqual(event.actor, patient)
+        self.assertEqual(event.metadata, {"revision": signup.revision})
+        with self.assertRaises(ValidationError):
+            review_signup(
+                signup, signup.revision, SignupWorkflow.REVIEW_REJECTED, patient
+            )
+        reviewed.revision += 1
+        reviewed.save(update_fields=["revision"])
+        with self.assertRaises(ValidationError):
+            transition_signup(reviewed, SignupWorkflow.SIGNUP_FINALISING)
+
+    def test_review_rejects_stale_or_unauthorised_requests(self):
+        signup, patient = self._reviewable_carer_signup()
+        stranger = get_user_model().objects.create_user(
+            username="other@example.com",
+            email="other@example.com",
+            password="Synthetic-password-123",
+            is_active=True,
+        )
+        with self.assertRaises(PermissionDenied):
+            review_signup(
+                signup, signup.revision, SignupWorkflow.REVIEW_APPROVED, stranger
+            )
+        patient.require_2_fact_auth = True
+        with self.assertRaises(PermissionDenied):
+            review_signup(
+                signup, signup.revision, SignupWorkflow.REVIEW_APPROVED, patient
+            )
+        patient.require_2_fact_auth = False
+        with self.assertRaises(ValidationError):
+            review_signup(
+                signup,
+                signup.revision + 1,
+                SignupWorkflow.REVIEW_APPROVED,
+                patient,
+            )
+        signup.refresh_from_db()
+        self.assertEqual(
+            signup.patient_review_state, SignupWorkflow.REVIEW_PENDING
+        )
+        with self.assertRaises(ValidationError):
+            reopen_signup_for_edit(
+                signup, signup.revision, session_key="owner", allow_verified=True
+            )
+
+    def test_patient_rejection_does_not_accept_or_finalise_proposal(self):
+        signup, patient = self._reviewable_carer_signup()
+        reviewed = review_signup(
+            signup, signup.revision, SignupWorkflow.REVIEW_REJECTED, patient
+        )
+        self.assertIsNone(reviewed.accepted_revision)
+        self.assertEqual(reviewed.payload, {"answer": "synthetic"})
+        self.assertEqual(
+            reviewed.carer_access_state, SignupWorkflow.ACCESS_NOT_REQUESTED
+        )
+        with self.assertRaises(ValidationError):
+            transition_signup(reviewed, SignupWorkflow.SIGNUP_FINALISING)
 
 
 @override_settings(
