@@ -16,6 +16,7 @@ from django.db.models import F, Q
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
+from django.utils.module_loading import import_string
 from django.views.decorators.debug import sensitive_variables
 from registry.patients.models import Patient
 
@@ -1015,6 +1016,7 @@ def request_resume(
     signup_id=None,
     *,
     candidate_roles=None,
+    email_purpose="resume",
 ):
     if signup_id is not None and candidate_roles is not None:
         raise ValueError("A specific signup cannot have candidate roles.")
@@ -1054,13 +1056,25 @@ def request_resume(
         return False
     url = make_full_url(reverse("signup_resume_link", args=[signup.pk]))
     url = f"{url}#{secret}"
+    content = None
+    handler = getattr(settings, "SIGNUP_EMAIL_CONTENT_HANDLER", None)
+    if handler:
+        content = import_string(handler)(signup, url, email_purpose)
+    if content is None:
+        content = (
+            "Continue your registration",
+            f"Use this link to continue your registration:\n\n{url}\n\n"
+            "The link expires in 30 minutes and can only be used once.",
+            None,
+        )
+    subject, body, html_body = content
     delivered = send_mail(
-        "Continue your registration",
-        f"Use this link to continue your registration:\n\n{url}\n\n"
-        "The link expires in 30 minutes and can only be used once.",
+        subject,
+        body,
         settings.DEFAULT_FROM_EMAIL,
         [signup.contact_email],
         fail_silently=False,
+        html_message=html_body,
     )
     if delivered != 1:
         raise smtplib.SMTPException("Signup email was not accepted for delivery.")
