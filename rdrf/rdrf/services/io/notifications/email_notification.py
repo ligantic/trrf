@@ -32,11 +32,15 @@ class RdrfEmail(object):
         description=None,
         email_notification=None,
         language=None,
+        excluded_recipients=None,
     ):
         self.email_from = None
         self.recipient_dict = {}  # Dict of email addresses with preferred language
         self.email_templates = []
         self.template_data = {}
+        self.excluded_recipients = {
+            recipient.casefold() for recipient in excluded_recipients or ()
+        }
 
         self.reg_code = reg_code
         self.description = description
@@ -169,7 +173,9 @@ class RdrfEmail(object):
         return [
             r
             for r in recipients
-            if self._valid_email(r) and self._is_allowed_to_email(r)
+            if self._valid_email(r)
+            and r.casefold() not in self.excluded_recipients
+            and self._is_allowed_to_email(r)
         ]
 
     def _valid_email(self, s):
@@ -292,14 +298,20 @@ class RdrfEmail(object):
 
 
 def process_given_notification(
-    notification, template_data=None, mandatory_recipients=None
+    notification,
+    template_data=None,
+    mandatory_recipients=None,
+    excluded_recipients=None,
 ):
     if notification.disabled:
         logger.warning("Email %s disabled" % notification)
         return False
     else:
         logger.info("Sending email %s" % notification)
-        email = RdrfEmail(email_notification=notification)
+        email = RdrfEmail(
+            email_notification=notification,
+            excluded_recipients=excluded_recipients,
+        )
         email.recipient_dict = mandatory_recipients or {}
         email.template_data = template_data or {}
         return email.send()
@@ -328,9 +340,13 @@ def process_notification(
     mandatory_recipients=None,
     default_template=None,
     default_subject=None,
+    excluded_recipients=None,
 ):
     template_data = template_data or {}
     mandatory_recipients = mandatory_recipients or {}
+    excluded_recipients = {
+        recipient.casefold() for recipient in excluded_recipients or ()
+    }
     notes = EmailNotification.objects.filter(
         registry__code=reg_code, description=description
     )
@@ -343,13 +359,20 @@ def process_notification(
                 has_disabled = True
                 continue
             send_result = process_given_notification(
-                note, template_data, mandatory_recipients
+                note,
+                template_data,
+                mandatory_recipients,
+                excluded_recipients,
             )
             sent_successfully = sent_successfully and send_result
         return sent_successfully, has_disabled
     elif default_template:
         logger.debug("Registry notification not found, using default template")
-        recipient_list = list(mandatory_recipients.keys())
+        recipient_list = [
+            recipient
+            for recipient in mandatory_recipients
+            if recipient.casefold() not in excluded_recipients
+        ]
         num_sent_emails = process_raw_email(
             default_subject, default_template, template_data, recipient_list
         )
