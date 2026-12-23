@@ -823,6 +823,11 @@ class SignupAccessTests(TestCase):
         self.assertContains(response, 'for="id_new_password1"')
         self.assertContains(response, 'id="id_new_password1_helptext"')
         self.assertContains(response, 'class="form-control"', count=2)
+        self.assertContains(response, 'for="id_toggle-password"')
+        self.assertContains(
+            response, 'aria-controls="id_new_password1 id_new_password2"'
+        )
+        self.assertContains(response, 'type="password"', count=2)
         self.assertFalse(
             get_user_model()
             .objects.filter(email=self.signup.contact_email)
